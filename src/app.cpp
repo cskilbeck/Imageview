@@ -1447,8 +1447,12 @@ namespace
         LOG_INFO(L"COMMAND LINE: {}", cmd_line);
 
         // parse args
-        int argc;
+        int argc = 0;
         wchar **argv = CommandLineToArgvW(cmd_line.c_str(), &argc);
+        if(argv == null) {
+            return E_FAIL;
+        }
+        DEFER(LocalFree(argv));
 
         wchar const *filepath{ null };
 
@@ -3683,6 +3687,13 @@ namespace
 
         if(!settings.first_run && !settings.fullscreen) {
 
+            if(settings.window_placement.showCmd == SW_SHOWMINIMIZED ||
+               settings.window_placement.showCmd == SW_MINIMIZE ||
+               settings.window_placement.showCmd == SW_HIDE) {
+                settings.window_placement.showCmd =
+                    (settings.window_placement.flags & WPF_RESTORETOMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+            }
+
             // set the window placement but keep the window hidden
 
             WINDOWPLACEMENT hidden = settings.window_placement;
@@ -3793,7 +3804,7 @@ namespace
 
             case copydata_t::commandline: {
 
-                if(s_minimized) {
+                if(s_minimized || IsIconic(hwnd)) {
                     ShowWindow(hwnd, SW_RESTORE);
                 }
                 SetForegroundWindow(hwnd);
@@ -3801,8 +3812,13 @@ namespace
                 SwitchToThisWindow(window, true);
 
                 // must copy the data before returning from this message handler
-                std::wstring cmd_line(reinterpret_cast<wchar const *>(c->lpData));
-                on_command_line(cmd_line);
+                if(c->lpData != null && c->cbData >= sizeof(wchar)) {
+                    std::wstring cmd_line(reinterpret_cast<wchar const *>(c->lpData), c->cbData / sizeof(wchar));
+                    while(!cmd_line.empty() && cmd_line.back() == L'\0') {
+                        cmd_line.pop_back();
+                    }
+                    on_command_line(cmd_line);
+                }
 
             } break;
 
@@ -4132,6 +4148,12 @@ namespace
     {
         if(!settings.fullscreen) {
             GetWindowPlacement(window, &settings.window_placement);
+            if(settings.window_placement.showCmd == SW_SHOWMINIMIZED ||
+               settings.window_placement.showCmd == SW_MINIMIZE ||
+               settings.window_placement.showCmd == SW_HIDE) {
+                settings.window_placement.showCmd =
+                    (settings.window_placement.flags & WPF_RESTORETOMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+            }
         }
         PostQuitMessage(0);
     }
@@ -4448,10 +4470,6 @@ namespace
 
         main_stopwatch.report(L"initial");
 
-        recent_files::init();
-
-        main_stopwatch.report(L"recent_files::init");
-
         // com
 
         CHK_HR(CoInitializeEx(null, COINIT_APARTMENTTHREADED));
@@ -4495,9 +4513,22 @@ namespace
                 // a filename to load)
 
                 if(!cmd_line.empty()) {
+                    std::wstring msg_to_send = cmd_line;
+                    int argc = 0;
+                    wchar **argv = CommandLineToArgvW(cmd_line.c_str(), &argc);
+                    if(argv != null) {
+                        DEFER(LocalFree(argv));
+                        if(argc > 1 && argv[1] != null) {
+                            std::wstring fullpath;
+                            if(SUCCEEDED(file::get_full_path(argv[1], fullpath))) {
+                                msg_to_send = std::format(L"\"{}\" \"{}\"", argv[0], fullpath);
+                            }
+                        }
+                    }
+
                     COPYDATASTRUCT c;
-                    c.cbData = static_cast<DWORD>(cmd_line.size() * sizeof(wchar));
-                    c.lpData = reinterpret_cast<void *>(cmd_line.data());
+                    c.cbData = static_cast<DWORD>((msg_to_send.size() + 1) * sizeof(wchar));
+                    c.lpData = reinterpret_cast<void *>(msg_to_send.data());
                     c.dwData = static_cast<DWORD>(copydata_t::commandline);
                     SendMessageW(existing_window, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&c));
                 }
@@ -4514,6 +4545,10 @@ namespace
         }
 
         main_stopwatch.report(L"reuse_window");
+
+        recent_files::init();
+
+        main_stopwatch.report(L"recent_files::init");
 
         // report system memory for log
 
@@ -4655,12 +4690,18 @@ namespace
 
         if(relaunch_as_admin) {
             std::wstring args;
-            int argc;
+            int argc = 0;
             LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-            for(int i = 1; i < argc; ++i) {
-                args = args + argv[i];
+            if(argv != null) {
+                DEFER(LocalFree(argv));
+                for(int i = 1; i < argc; ++i) {
+                    if(!args.empty()) {
+                        args += L" ";
+                    }
+                    args += std::format(L"\"{}\"", argv[i]);
+                }
+                ShellExecuteW(null, L"runas", argv[0], args.c_str(), 0, SW_SHOWNORMAL);
             }
-            ShellExecuteW(null, L"runas", argv[0], args.c_str(), 0, SW_SHOWNORMAL);
         }
         return S_OK;
     }

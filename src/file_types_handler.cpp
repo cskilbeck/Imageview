@@ -56,8 +56,8 @@ namespace
                                    name.c_str(),
                                    0,
                                    REG_SZ,
-                                   reinterpret_cast<byte const *>(value.data()),
-                                   static_cast<DWORD>(value.size() * sizeof(wchar))));
+                                   reinterpret_cast<byte const *>(value.c_str()),
+                                   static_cast<DWORD>((value.size() + 1) * sizeof(wchar))));
 
         return S_OK;
     }
@@ -77,8 +77,11 @@ namespace
 
     HRESULT delete_registry_key(HKEY parent_key, std::wstring const &path)
     {
-        CHK_LSTATUS(RegDeleteTreeW(parent_key, path.c_str()));
-        return S_OK;
+        LSTATUS l = RegDeleteTreeW(parent_key, path.c_str());
+        if(l == ERROR_PATH_NOT_FOUND || l == ERROR_FILE_NOT_FOUND) {
+            return S_OK;
+        }
+        return HRESULT_FROM_WIN32(l);
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -115,7 +118,7 @@ namespace
 
     //////////////////////////////////////////////////////////////////////
 
-    HRESULT update_handler(modify_registry_type mrt, bool *check)
+    HRESULT update_handler(modify_registry_type mrt, bool all_users, bool *check)
     {
         // HKCU\Software\Classes\ImageView.file\DefaultIcon = REG_SZ "exe_path",0
         // HKCU\Software\Classes\ImageView.file\shell\open\command = REG_SZ "exe_path" "%1"
@@ -129,7 +132,7 @@ namespace
         // maybe delete HKCU\Software\Classes\ImageView.file
         // maybe delete HKCU\Software\Classes\Applications\ImageView.exe
 
-        auto HK = HKEY_CURRENT_USER;
+        HKEY HK = all_users ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
 
         std::wstring app_filename;
         CHK_HR(imageview::get_app_filename(app_filename));
@@ -177,7 +180,9 @@ namespace
 
             // NOTE: only HKCU for explorer file extension OpenWithProdIds
 
-            CHK_HR(update_registry_value(mrt, HKEY_CURRENT_USER, open_with_path, handler_name, L"", check));
+            if(!all_users) {
+                CHK_HR(update_registry_value(mrt, HKEY_CURRENT_USER, open_with_path, handler_name, L"", check));
+            }
         }
 
         if(mrt == mrt_delete) {
@@ -194,28 +199,28 @@ namespace imageview
     //////////////////////////////////////////////////////////////////////
     // returns true if any fragments of the hander are still there
 
-    HRESULT check_filetype_handler(bool &is_installed)
+    HRESULT check_filetype_handler(bool all_users, bool &is_installed)
     {
         is_installed = false;
-        CHK_HR(update_handler(mrt_check, &is_installed));
+        CHK_HR(update_handler(mrt_check, all_users, &is_installed));
 
         return S_OK;
     }
 
     //////////////////////////////////////////////////////////////////////
 
-    HRESULT install_filetype_handler()
+    HRESULT install_filetype_handler(bool all_users)
     {
-        CHK_HR(update_handler(mrt_set, null));
+        CHK_HR(update_handler(mrt_set, all_users, null));
         SHChangeNotify(SHCNE_ASSOCCHANGED, 0, null, null);
         return S_OK;
     }
 
     //////////////////////////////////////////////////////////////////////
 
-    HRESULT remove_filetype_handler()
+    HRESULT remove_filetype_handler(bool all_users)
     {
-        CHK_HR(update_handler(mrt_delete, null));
+        CHK_HR(update_handler(mrt_delete, all_users, null));
         SHChangeNotify(SHCNE_ASSOCCHANGED, 0, null, null);
         return S_OK;
     }

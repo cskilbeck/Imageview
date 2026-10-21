@@ -35,16 +35,24 @@ namespace
 
     //////////////////////////////////////////////////////////////////////
 
+    bool is_all_users(HWND dlg)
+    {
+        return ComboBox_GetCurSel(GetDlgItem(dlg, IDC_COMBO_EXPLORER_ALL_USERS)) == all_users;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
     void update_controls(HWND dlg)
     {
         uint show_elevate_button = SW_HIDE;
         bool enable_add_remove = true;
+        bool all_users_selected = is_all_users(dlg);
 
         // this will fail if we're trying to check all users and we're not elevated, but that's ok
         bool is_installed = true;
-        check_filetype_handler(is_installed);
+        check_filetype_handler(all_users_selected, is_installed);
 
-        if(!app::is_elevated && ComboBox_GetCurSel(GetDlgItem(dlg, IDC_COMBO_EXPLORER_ALL_USERS)) == all_users) {
+        if(!app::is_elevated && all_users_selected) {
 
             show_elevate_button = SW_SHOW;
             enable_add_remove = false;
@@ -65,7 +73,7 @@ namespace
         HWND combo = GetDlgItem(hwnd, IDC_COMBO_EXPLORER_ALL_USERS);
         ComboBox_InsertString(combo, current_user, localize(IDS_CURRENT_USER).c_str());    // Current User is index 0
         ComboBox_InsertString(combo, all_users, localize(IDS_ALL_USERS).c_str());          // All Users is index 1
-        ComboBox_SetCurSel(combo, 0);
+        ComboBox_SetCurSel(combo, app::is_elevated ? all_users : current_user);
         update_controls(hwnd);
         return false;
     }
@@ -82,20 +90,20 @@ namespace
         } break;
 
         case IDC_BUTTON_EXPLORER_ADD_FILE_TYPES: {
-            install_filetype_handler();
+            install_filetype_handler(is_all_users(hwnd));
             update_controls(hwnd);
             show_message(hwnd, 2000, localize(IDS_ADDED_FILE_TYPES));
         } break;
 
         case IDC_BUTTON_EXPLORER_REMOVE_FILE_TYPES: {
-            remove_filetype_handler();
+            remove_filetype_handler(is_all_users(hwnd));
             update_controls(hwnd);
             show_message(hwnd, 2000, localize(IDS_REMOVED_FILE_TYPES));
         } break;
 
         case IDC_BUTTON_EXPLORER_RESTART_AS_ADMIN: {
             PostMessageW(app::window, app::WM_RELAUNCH_AS_ADMIN, 0, 0);
-            DestroyWindow(hwnd);
+            SendMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDCANCEL, 0), 0);
         } break;
 
         case IDC_BUTTON_EXPLORER_PURGE_REGISTRY: {
@@ -103,7 +111,10 @@ namespace
                           localize(IDS_REALLY_PURGE).c_str(),
                           localize(IDS_AppName).c_str(),
                           MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                remove_filetype_handler();
+                remove_filetype_handler(false);
+                if(app::is_elevated) {
+                    remove_filetype_handler(true);
+                }
                 delete_settings_from_registry();
                 update_controls(hwnd);
                 show_message(hwnd, 2000, localize(IDS_PURGED_EVERYTHING));
