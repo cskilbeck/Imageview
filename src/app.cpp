@@ -2599,6 +2599,7 @@ namespace
             SetWindowPlacement(window, &settings.window_placement);
             ignore_dpi_for_a_moment = false;
         }
+        settings_ui::new_settings_update();
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -4338,6 +4339,9 @@ namespace
             settings_t *new_settings = reinterpret_cast<settings_t *>(lParam);
             settings_t old_settings = settings;
             settings = *new_settings;
+            settings.fullscreen = old_settings.fullscreen;
+            settings.window_placement = old_settings.window_placement;
+            settings.fullscreen_rect = old_settings.fullscreen_rect;
             delete new_settings;
             on_new_settings(old_settings);
         } break;
@@ -4390,6 +4394,7 @@ namespace
 
             if(!f->is_clipboard) {
                 settings.last_file_loaded = f->filename;
+                settings_ui::new_settings_update();
 
                 // best-effort: may fail on read-only files or volumes
                 (void)file::set_access_time(f->filename, now);
