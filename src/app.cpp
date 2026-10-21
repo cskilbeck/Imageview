@@ -773,10 +773,47 @@ namespace
 
     //////////////////////////////////////////////////////////////////////
 
+    bool looks_like_path(std::wstring const &s)
+    {
+        if(s.empty() || s.size() > 1024) {
+            return false;
+        }
+        if(s.find_first_of(L"\r\n\t<>\"|?*") != std::wstring::npos) {
+            return false;
+        }
+        if(s.find_first_of(L"\\/") != std::wstring::npos) {
+            return true;
+        }
+        if(s.size() >= 2 && iswalpha(s[0]) && s[1] == L':') {
+            return true;
+        }
+        std::wstring ext;
+        if(SUCCEEDED(file::get_extension(s, ext)) && ext.size() >= 2 && ext.size() <= 10) {
+            bool alnum_ext = true;
+            for(size_t i = 1; i < ext.size(); ++i) {
+                if(!iswalnum(ext[i])) {
+                    alnum_ext = false;
+                    break;
+                }
+            }
+            if(alnum_ext) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
     HRESULT load_image_file(std::wstring const &filepath)
     {
+        if(filepath.empty()) {
+            return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        }
         if(!file::exists(filepath)) {
-            set_message(std::format(L"{} {}", localize(IDS_CANT_LOAD_FILE), filepath), 2);
+            if(looks_like_path(filepath)) {
+                set_message(std::format(L"{} {}", localize(IDS_CANT_LOAD_FILE), filepath), 2);
+            }
             return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
         }
         return load_image(filepath);
@@ -2047,10 +2084,8 @@ namespace
         UINT cf_png = RegisterClipboardFormatW(L"PNG");
         UINT cf_filename = RegisterClipboardFormatW(CFSTR_FILENAMEW);
 
-        image::image_file &f = clipboard_image_file;
+        image::image_file f;
         f.is_clipboard = true;
-        f.bytes.clear();
-        f.pixels.clear();
         f.hresult = E_FAIL;
 
         if(IsClipboardFormatAvailable(cf_png)) {
@@ -2082,8 +2117,9 @@ namespace
             f.is_cache_load = true;
             f.view_count = 0;
             CHK_HR(image::decode(&f));
-            f.img.pixels = f.pixels.data();
-            return show_image(&f);
+            clipboard_image_file = std::move(f);
+            clipboard_image_file.img.pixels = clipboard_image_file.pixels.data();
+            return show_image(&clipboard_image_file);
         }
 
         UINT fmt = 0;
@@ -2095,6 +2131,8 @@ namespace
         if(fmt != 0) {
             std::vector<byte> buffer;
             CHK_HR(append_clipboard_to_buffer(buffer, fmt));
+            buffer.push_back(0);
+            buffer.push_back(0);
             return file_dropper.on_drop_string(reinterpret_cast<wchar const *>(buffer.data()));
         }
         return S_OK;
@@ -2458,8 +2496,17 @@ namespace
 
         static auto check_fixedgrid = []() -> uint { return settings.fixed_checkerboard ? MFS_CHECKED : 0; };
 
+        static auto got_paste = []() -> uint {
+            UINT cf_png = RegisterClipboardFormatW(L"PNG");
+            UINT cf_filename = RegisterClipboardFormatW(CFSTR_FILENAMEW);
+            bool can_paste = IsClipboardFormatAvailable(cf_png) || IsClipboardFormatAvailable(CF_DIB) ||
+                             IsClipboardFormatAvailable(cf_filename) || IsClipboardFormatAvailable(CF_UNICODETEXT);
+            return can_paste ? 0 : MFS_DISABLED;
+        };
+
         static std::unordered_map<UINT, std::function<uint()>> menu_process_table = {
             { ID_COPY, got_selection },
+            { ID_PASTE, got_paste },
             { ID_SELECT_ALL, got_image },
             { ID_SELECT_NONE, got_image },
             { ID_SELECT_CROP, got_selection },

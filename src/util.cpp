@@ -359,10 +359,16 @@ namespace imageview
 
     std::wstring strip_quotes(std::wstring const &s)
     {
-        if(s.front() != L'"' || s.back() != L'"') {
-            return s;
+        size_t start = s.find_first_not_of(L" \t\r\n");
+        if(start == std::wstring::npos) {
+            return L"";
         }
-        return s.substr(1, s.size() - 2);
+        size_t end = s.find_last_not_of(L" \t\r\n");
+        std::wstring trimmed = s.substr(start, end - start + 1);
+        if(trimmed.size() < 2 || trimmed.front() != L'"' || trimmed.back() != L'"') {
+            return trimmed;
+        }
+        return trimmed.substr(1, trimmed.size() - 2);
     }
 
     //////////////////////////////////////////////////////////////////////
