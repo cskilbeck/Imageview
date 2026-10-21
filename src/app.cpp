@@ -917,6 +917,25 @@ namespace
         if(settings.show_filename != old_settings.show_filename) {
             update_filename_message();
         }
+
+        if(settings.image_rotation_option != old_settings.image_rotation_option) {
+            std::wstring reload_filename;
+            if(current_file != null && !current_file->is_clipboard) {
+                reload_filename = current_file->filename;
+                current_file = null;
+            }
+            {
+                std::lock_guard lock(cache_mutex);
+                for(auto &fl : loaded_files) {
+                    delete fl.second;
+                }
+                loaded_files.clear();
+                cache_in_use = 0;
+            }
+            if(!reload_filename.empty()) {
+                load_image(reload_filename);
+            }
+        }
     }
 
     //////////////////////////////////////////////////////////////////////

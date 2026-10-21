@@ -9,7 +9,7 @@
 namespace imageview::logger
 {
     level log_level = level::debug;
-    bool log_to_stdout{ false };
+    bool log_to_stdout{ true };
     std::mutex log_console_mutex;
 
     //////////////////////////////////////////////////////////////////////
@@ -34,7 +34,11 @@ namespace imageview::logger
             (void)freopen_s(&fpstdin, "CONIN$", "r", stdin);
             (void)freopen_s(&fpstdout, "CONOUT$", "w", stdout);
             (void)freopen_s(&fpstderr, "CONOUT$", "w", stderr);
-            // util::console_set_ansi_enabled(true);
+            HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+            DWORD mode = 0;
+            if(GetConsoleMode(hOut, &mode)) {
+                SetConsoleMode(hOut, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
             return true;
         }
     }

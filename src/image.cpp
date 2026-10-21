@@ -413,17 +413,35 @@ namespace imageview::image
 
         WICBitmapTransformOptions transform = WICBitmapTransformRotate0;
 
-        ComPtr<IWICMetadataQueryReader> mqr;
-        if(SUCCEEDED(frame->GetMetadataQueryReader(&mqr))) {
+        if(settings.image_rotation_option != exif_option::exif_option_ignore) {
 
-            wchar const *orientation_flag = L"/app1/ifd/{ushort=274}";
+            ComPtr<IWICMetadataQueryReader> mqr;
+            if(SUCCEEDED(frame->GetMetadataQueryReader(&mqr))) {
 
-            PROPVARIANT var;
-            PropVariantInit(&var);
+                wchar const *orientation_flag = L"/app1/ifd/{ushort=274}";
 
-            if(SUCCEEDED(mqr->GetMetadataByName(orientation_flag, &var))) {
-                if(var.vt == VT_UI2) {
-                    transform = convert_exif_to_wic_transform(var.uiVal);
+                PROPVARIANT var;
+                PropVariantInit(&var);
+
+                if(SUCCEEDED(mqr->GetMetadataByName(orientation_flag, &var))) {
+                    if(var.vt == VT_UI2) {
+                        transform = convert_exif_to_wic_transform(var.uiVal);
+                        LOG_DEBUG(L"EXIF orientation for {} is {} (WIC transform {}, setting={})",
+                                  file->filename,
+                                  var.uiVal,
+                                  (uint)transform,
+                                  (uint)settings.image_rotation_option);
+                    }
+                    (void)PropVariantClear(&var);
+                }
+            }
+
+            if(transform != WICBitmapTransformRotate0 &&
+               settings.image_rotation_option == exif_option::exif_option_prompt) {
+                if(file->is_cache_load ||
+                   message_box(app::window, L"Apply EXIF orientation transform?", MB_YESNO | MB_ICONQUESTION) !=
+                       IDYES) {
+                    transform = WICBitmapTransformRotate0;
                 }
             }
         }
@@ -440,10 +458,13 @@ namespace imageview::image
 
         CHK_HR(bmp_src->GetSize(&w, &h));
 
-        SIZE dst_size{ static_cast<LONG>(w), static_cast<LONG>(h) };
-        SIZE src_size = constrain_dimensions(dst_size);
+        SIZE src_size{ static_cast<LONG>(w), static_cast<LONG>(h) };
+        SIZE dst_size = constrain_dimensions(src_size);
 
         if(dst_size.cx != src_size.cx || dst_size.cy != src_size.cy) {
+
+            LOG_DEBUG(
+                L"Rescaling {} from {}x{} to {}x{}", file->filename, src_size.cx, src_size.cy, dst_size.cx, dst_size.cy);
 
             ComPtr<IWICBitmapScaler> scaler;
             CHK_HR(wic->CreateBitmapScaler(&scaler));
@@ -501,7 +522,7 @@ namespace imageview::image
 
             uint64 pitch = bytes_per_row(dst_size.cx);
 
-            if(pitch * dst_size.cx >= UINT32_MAX) {
+            if(pitch * dst_size.cy >= UINT32_MAX) {
                 return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
             }
 
