@@ -38,6 +38,7 @@ namespace
         // WM_USER posted to the settings page toggles section expand/collapse
 
         PostMessage(tab, WM_USER, 0, reinterpret_cast<LPARAM>(&setting));
+        post_new_settings();
     }
 }
 
