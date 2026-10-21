@@ -904,7 +904,7 @@ namespace
                 CHK_HR(file::get_filename(name, name));
             }
             // TODO (chs): localize 'x'
-            details = std::format(L" {}x{}", current_file->img.width, current_file->img.height);
+            details = std::format(L" {}x{}", texture_width, texture_height);
         }
         SetWindowTextW(window, std::format(L"{}{}{}", admin, name, details).c_str());
         return S_OK;
@@ -1669,6 +1669,10 @@ namespace
         reset_zoom(settings.zoom_mode);
         current_rect = target_rect;
         clear_selection();
+        setup_window_text();
+        if(current_file != null && !current_message.empty() && current_message.starts_with(current_file->filename)) {
+            current_message = std::format(L"{} {}x{}", current_file->filename, texture_width, texture_height);
+        }
     }
 
     void normalize_selection()
@@ -1753,10 +1757,19 @@ namespace
 
         std::swap(texture_width, texture_height);
 
-        // rotate the draw rectangle by 90 degrees
+        // rotate the draw rectangle by 90 degrees (or re-apply zoom mode if not manually zoomed/dragged)
 
-        target_rect = target_rect.rotate90();
+        if(!has_been_zoomed_or_dragged) {
+            reset_zoom(last_zoom_mode);
+        } else {
+            target_rect = target_rect.rotate90();
+        }
         current_rect = target_rect;
+
+        setup_window_text();
+        if(current_file != null && !current_message.empty() && current_message.starts_with(current_file->filename)) {
+            current_message = std::format(L"{} {}x{}", current_file->filename, texture_width, texture_height);
+        }
     }
 
     //////////////////////////////////////////////////////////////////////
