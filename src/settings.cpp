@@ -53,7 +53,7 @@ namespace
                               0,
                               REG_SZ,
                               reinterpret_cast<byte const *>(s.c_str()),
-                              static_cast<DWORD>(s.size() * sizeof(wchar))));
+                              static_cast<DWORD>((s.size() + 1) * sizeof(wchar))));
         return S_OK;
     }
 

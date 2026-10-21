@@ -9,7 +9,11 @@
 namespace imageview::logger
 {
     level log_level = level::debug;
+#if defined(_DEBUG)
     bool log_to_stdout{ true };
+#else
+    bool log_to_stdout{ false };
+#endif
     std::mutex log_console_mutex;
 
     //////////////////////////////////////////////////////////////////////

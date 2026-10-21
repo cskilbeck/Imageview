@@ -588,6 +588,46 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
+    // remove furthest items from cache until cache_in_use + required_bytes <= cache_size
+
+    void trim_cache(uint64 required_bytes = 0)
+    {
+        size_t cache_size = settings.cache_size_mb * 1048576llu;
+
+        while((cache_in_use + required_bytes) > cache_size) {
+
+            image::image_file *loser = null;
+            uint loser_diff = 0;
+            for(auto const &fl : loaded_files) {
+                if(fl.second == current_file) {
+                    continue;
+                }
+                uint diff = (fl.second->index == -1)
+                                ? UINT_MAX
+                                : static_cast<uint>(std::abs(fl.second->index - current_file_cursor));
+                if(diff > loser_diff) {
+                    loser_diff = diff;
+                    loser = fl.second;
+                }
+            }
+
+            if(loser != null) {
+
+                LOG_DEBUG(L"Removing {} ({}) from cache (now {} MB in use)",
+                          loser->filename,
+                          loser->index,
+                          cache_in_use / 1048576);
+
+                cache_in_use -= loser->total_size();
+                loaded_files.erase(loser->filename);
+                delete loser;
+            } else {
+                break;
+            }
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////
     // warm the cache by loading N files either side of the current one
 
     HRESULT warm_cache()
@@ -616,38 +656,7 @@ namespace
 
                             size_t cache_size = settings.cache_size_mb * 1048576llu;
 
-                            while((cache_in_use + img_size) > cache_size) {
-
-                                image::image_file *loser = null;
-                                uint loser_diff = 0;
-                                for(auto const &fl : loaded_files) {
-                                    if(fl.second == current_file) {
-                                        continue;
-                                    }
-                                    uint diff =
-                                        (fl.second->index == -1)
-                                            ? UINT_MAX
-                                            : static_cast<uint>(std::abs(fl.second->index - current_file_cursor));
-                                    if(diff > loser_diff) {
-                                        loser_diff = diff;
-                                        loser = fl.second;
-                                    }
-                                }
-
-                                if(loser != null) {
-
-                                    LOG_DEBUG(L"Removing {} ({}) from cache (now {} MB in use)",
-                                              loser->filename,
-                                              loser->index,
-                                              cache_in_use / 1048576);
-
-                                    cache_in_use -= loser->total_size();
-                                    loaded_files.erase(loser->filename);
-                                    delete loser;
-                                } else {
-                                    break;
-                                }
-                            }
+                            trim_cache(img_size);
 
                             if((cache_in_use + img_size) <= cache_size) {
 
@@ -953,6 +962,14 @@ namespace
 
         if(settings.show_filename != old_settings.show_filename) {
             update_filename_message();
+        }
+
+        if(settings.cache_size_mb != old_settings.cache_size_mb) {
+            {
+                std::lock_guard lock(cache_mutex);
+                trim_cache(0);
+            }
+            warm_cache();
         }
 
         if(settings.image_rotation_option != old_settings.image_rotation_option) {
@@ -4695,7 +4712,9 @@ namespace
 
         if(requested_file == null) {
 
-            if(settings.auto_paste && IsClipboardFormatAvailable(CF_DIBV5)) {
+            UINT cf_png = RegisterClipboardFormatW(L"PNG");
+            if(settings.auto_paste && (IsClipboardFormatAvailable(cf_png) || IsClipboardFormatAvailable(CF_DIB) ||
+                                       IsClipboardFormatAvailable(CF_DIBV5))) {
 
                 on_paste();
 
