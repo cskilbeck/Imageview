@@ -107,6 +107,8 @@ using Microsoft::WRL::ComPtr;
 #include <format>
 #include <functional>
 #include <deque>
+#include <condition_variable>
+#include <unordered_set>
 #include <algorithm>
 #include <mutex>
 #include <vector>
@@ -142,6 +144,7 @@ using Microsoft::WRL::ComPtr;
 #include "timer.h"
 #include "thread_pool.h"
 #include "image.h"
+#include "tiles.h"
 #include "settings.h"
 #include "hotkeys.h"
 #include "scrollbar.h"

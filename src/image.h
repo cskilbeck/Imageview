@@ -60,6 +60,56 @@ namespace imageview::image
     };
 
     //////////////////////////////////////////////////////////////////////
+    // maps output pixel (x, y) to source pixel (x0 + xx * x + xy * y, y0 + yx * x + yy * y)
+    // where each of xx, xy, yx, yy is -1, 0 or 1 (an axis aligned flip/rotate, maybe offset for a crop)
+
+    struct pixel_mapping
+    {
+        int64 x0{ 0 };
+        int64 y0{ 0 };
+        int xx{ 1 };
+        int xy{ 0 };
+        int yx{ 0 };
+        int yy{ 1 };
+        uint width{ 0 };     // output width
+        uint height{ 0 };    // output height
+
+        static pixel_mapping identity(uint w, uint h)
+        {
+            pixel_mapping m;
+            m.width = w;
+            m.height = h;
+            return m;
+        }
+
+        // the mapping for displaying a stored image with this EXIF orientation (1..8)
+        static pixel_mapping from_exif(uint src_w, uint src_h, uint16 orientation);
+
+        // the same mapping restricted to output rect (x, y, w, h)
+        pixel_mapping sub_rect(uint x, uint y, uint w, uint h) const
+        {
+            pixel_mapping m = *this;
+            m.x0 = x0 + xx * static_cast<int64>(x) + xy * static_cast<int64>(y);
+            m.y0 = y0 + yx * static_cast<int64>(x) + yy * static_cast<int64>(y);
+            m.width = w;
+            m.height = h;
+            return m;
+        }
+
+        bool is_identity() const
+        {
+            return x0 == 0 && y0 == 0 && xx == 1 && xy == 0 && yx == 0 && yy == 1;
+        }
+    };
+
+    // copy output rect (x, y, w, h) of mapping m applied to src into dst (BGRA)
+    // m must only reference pixels inside src (not checked per pixel)
+    void copy_mapped(image_t const &src, pixel_mapping const &m, uint x, uint y, uint w, uint h, byte *dst, size_t dst_pitch);
+
+    // check that a mapping only references pixels inside an image of size src_w * src_h
+    bool mapping_in_bounds(pixel_mapping const &m, uint src_w, uint src_h);
+
+    //////////////////////////////////////////////////////////////////////
     // an image file that has maybe been loaded, successfully or not
 
     struct image_file
@@ -91,6 +141,10 @@ namespace imageview::image
 
         image_t img{};
 
+        // if img is too big for a GPU texture, a downscaled copy which isn't (see make_overview)
+        std::vector<byte> overview_pixels;
+        image_t overview{};
+
         bool is_decoded() const
         {
             return img.pixels != null;
@@ -101,17 +155,28 @@ namespace imageview::image
             if(!is_decoded()) {
                 return 0;
             }
-            return bytes.size() + img.size();
+            return bytes.size() + img.size() + overview_pixels.size();
         }
     };
 
     //////////////////////////////////////////////////////////////////////
 
+    // create a texture for file->overview if there is one, else file->img (making an overview first if it's too big)
     HRESULT create_texture(ID3D11Device *d3d_device,
                            ID3D11DeviceContext *d3d_context,
                            ID3D11Texture2D **texture,
                            ID3D11ShaderResourceView **srv,
-                           image_t &image);
+                           image_file const *file);
+
+    // largest texture dimension (d3d11 feature level 11 hardware limit)
+    uint constexpr max_texture_size = 16384;
+
+    // if file->img is bigger than max_texture_size, make file->overview (an area-averaged
+    // copy which fits), else clear it
+    HRESULT make_overview(image_file *file);
+
+    // area-averaging downscale of BGRA pixels
+    HRESULT downscale_pixels(image_t const &src, uint dst_w, uint dst_h, std::vector<byte> &dst, uint &dst_pitch);
 
     //////////////////////////////////////////////////////////////////////
 
@@ -130,14 +195,8 @@ namespace imageview::image
     // caller owns *result
     HRESULT encode_png_to_hglobal(byte const *pixels, uint w, uint h, HGLOBAL *result);
 
-    HRESULT save(std::wstring const &filename,
-                 byte const *bytes,
-                 uint width,
-                 uint height,
-                 uint pitch,
-                 bool flip_h,
-                 bool flip_v,
-                 rotation_angle_t rotation);
+    // save mapping m of src (e.g. with the current flip/rotate) to a file, the format is from the extension
+    HRESULT save(std::wstring const &filename, image_t const &src, pixel_mapping const &m);
 
     // image transforms
 

@@ -56,6 +56,7 @@ namespace imageview::app
         WM_AUTOMATION = WM_USER + 4,              // test automation request (lparam -> automation::request_t *)
         WM_EXIF_PROMPT = WM_USER + 5,             // ask about applying EXIF orientation to the current image
         WM_PREFETCH_SIZE = WM_USER + 6,           // prefetch size probe done (lparam -> image::image_file *)
+        WM_TILE_READY = WM_USER + 7,              // a big image tile is ready to upload (see tiles.h)
     };
 
     //////////////////////////////////////////////////////////////////////

@@ -81,6 +81,7 @@ set(IMAGEVIEW_SOURCES
     src/tab_hotkeys.cpp
     src/tab_settings.cpp
     src/thread_pool.cpp
+    src/tiles.cpp
     src/util.cpp
     src/wm_names.cpp
 )

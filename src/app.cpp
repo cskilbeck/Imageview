@@ -410,6 +410,15 @@ namespace
     int texture_width{ 0 };
     int texture_height{ 0 };
 
+    // full resolution tiles for images too big for one texture (drawn over the overview)
+    tiles::tile_renderer big_tiles;
+    std::vector<tiles::draw_item_t> tile_draw_list;
+
+    // size of the current image's pixels (texture_width/height are these, swapped if rotated
+    // 90/270, and the GPU texture may be smaller - see actual_texture_width/height)
+    int image_width{ 0 };
+    int image_height{ 0 };
+
     // zoom limits in pixels
     float min_zoom{ 8 };      // min size of entire image
     float max_zoom{ 192 };    // max size of 1 pixel
@@ -511,6 +520,7 @@ namespace
     };
 
     HRESULT show_image(image::image_file *f);
+    HRESULT open_clipboard(HWND owner);
     void on_exif_prompt();
     void on_prefetch_size(image::image_file *f);
     std::wstring load_error_message(std::wstring const &filename, HRESULT hr);
@@ -1029,22 +1039,22 @@ namespace
     // SetWindowText with ** admin ** prepender and current filename
 
     //////////////////////////////////////////////////////////////////////
-    // percentage of the image's real size the texture is shown at (100 unless it was too big)
+    // percentage of the image's real size it was loaded at (100 unless it was too big to keep in memory)
 
     int display_scale_percent()
     {
-        if(current_file == null || actual_texture_width == 0) {
+        if(current_file == null || !current_file->downscaled_on_load) {
             return 100;
         }
         uint source_w = current_file->source_width != 0 ? current_file->source_width : current_file->img.width;
         if(source_w == 0) {
             return 100;
         }
-        return std::clamp(static_cast<int>((uint64)actual_texture_width * 100 / source_w), 1, 100);
+        return std::clamp(static_cast<int>((uint64)current_file->img.width * 100 / source_w), 1, 100);
     }
 
     //////////////////////////////////////////////////////////////////////
-    // " 1920x1080" (as rotated) or " 17000x100 (shown at 96%)"
+    // " 1920x1080" (as rotated) or " 90000x60000 (shown at 50%)"
 
     std::wstring dims_text()
     {
@@ -1151,6 +1161,7 @@ namespace
                 reload_filename = current_file->filename;
                 current_file = null;
             }
+            big_tiles.clear();
             {
                 std::lock_guard lock(cache_mutex);
                 for(auto &fl : loaded_files) {
@@ -1187,7 +1198,7 @@ namespace
 
     HRESULT append_clipboard_to_buffer(std::vector<byte> &buffer, UINT format)
     {
-        CHK_BOOL(OpenClipboard(null));
+        CHK_HR(open_clipboard(window));
 
         DEFER(CloseClipboard());
 
@@ -1294,199 +1305,87 @@ namespace
 
     //////////////////////////////////////////////////////////////////////
     //
-    // copy_selection_to_texture
-    //
-    // This is all rather involved due to the idiotic decision to keep
-    // the original image untransformed and apply transformations (flip/rotate)
-    // when drawing it so we have to 'untransform' the selection rectangle, then
-    // copy the resulting piece, then apply the transform back to the copied bit.
-    // Most of which could be avoided by just modifying the image when
-    // flip/rotate are applied. But... hey ho, who knows what strange problems
-    // that might entail...
+    // the mapping from displayed image pixels (flipped/rotated) to the stored pixels, worked
+    // out from the matrix the shader uses so it always matches what's on screen
 
-    HRESULT copy_selection_to_texture(ID3D11Texture2D **texture)
+    image::pixel_mapping display_mapping()
     {
-        if(d3d_device.Get() == null) {
+        image::image_t const &img = current_file->img;
+
+        uint dw = img.width;
+        uint dh = img.height;
+        if(rotation == rotate_90 || rotation == rotate_270) {
+            std::swap(dw, dh);
+        }
+
+        XMFLOAT4X4 m;
+        XMStoreFloat4x4(&m, get_texture_transform());
+
+        // display pixel centre -> display uv -> image uv (row vector * matrix) -> image pixel
+        auto source = [&](double x, double y, int64 &sx, int64 &sy) {
+            double cx = (x + 0.5) / dw;
+            double cy = (y + 0.5) / dh;
+            double u = cx * m._11 + cy * m._21 + m._41;
+            double v = cx * m._12 + cy * m._22 + m._42;
+            sx = static_cast<int64>(floor(u * img.width));
+            sy = static_cast<int64>(floor(v * img.height));
+        };
+
+        int64 ox, oy, ax, ay, bx, by;
+        source(0, 0, ox, oy);
+        source(1, 0, ax, ay);
+        source(0, 1, bx, by);
+
+        image::pixel_mapping pm;
+        pm.x0 = ox;
+        pm.y0 = oy;
+        pm.xx = static_cast<int>(ax - ox);
+        pm.yx = static_cast<int>(ay - oy);
+        pm.xy = static_cast<int>(bx - ox);
+        pm.yy = static_cast<int>(by - oy);
+        pm.width = dw;
+        pm.height = dh;
+        return pm;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // the mapping for the selection (or the whole image if nothing's selected) as displayed
+
+    HRESULT selection_mapping(image::pixel_mapping &out)
+    {
+        if(current_file == null || !current_file->is_decoded()) {
             return E_NOT_VALID_STATE;
         }
 
-        vec2 t = vec2(sub_point(POINT{ texture_width, texture_height }, { 1, 1 }));
+        image::pixel_mapping m = display_mapping();
 
-        vec2 tl{ 0, 0 };
-        vec2 br{ static_cast<float>(texture_width) - 1, static_cast<float>(texture_height) - 1 };
+        int64 x0 = 0;
+        int64 y0 = 0;
+        int64 x1 = static_cast<int64>(m.width) - 1;
+        int64 y1 = static_cast<int64>(m.height) - 1;
 
         if(select_active) {
-            tl = select_anchor;
-            br = select_current;
+            vec2 tl = vec2::floor(vec2::min(select_anchor, select_current));
+            vec2 br = vec2::floor(vec2::max(select_anchor, select_current));
+            x0 = std::max(x0, static_cast<int64>(tl.x));
+            y0 = std::max(y0, static_cast<int64>(tl.y));
+            x1 = std::min(x1, static_cast<int64>(br.x));
+            y1 = std::min(y1, static_cast<int64>(br.y));
         }
 
-        // unfsck the selection rect
-
-        bool fh = flip_horiz;
-        bool fv = flip_vert;
-
-        if(rotation == rotate_90 || rotation == rotate_270) {
-            std::swap(fh, fv);
-        }
-
-        if(fh) {
-            tl.x = t.x - tl.x;
-            br.x = t.x - br.x;
-        }
-
-        if(fv) {
-            tl.y = t.y - tl.y;
-            br.y = t.y - br.y;
-        }
-
-        switch(rotation) {
-
-        case rotate_90:
-            tl = { tl.y, t.x - tl.x };
-            br = { br.y, t.x - br.x };
-            break;
-
-        case rotate_180:
-            tl = { t.x - tl.x, t.y - tl.y };
-            br = { t.x - br.x, t.y - br.y };
-            break;
-
-        case rotate_270:
-            tl = { t.y - tl.y, tl.x };
-            br = { t.y - br.y, br.x };
-            break;
-        }
-
-        vec2 ntl = vec2::min(tl, br);
-        vec2 nbr = vec2::max(tl, br);
-
-        tl = ntl;
-        br = nbr;
-
-        // 1. Copy region into a texture
-
-        // TODO (chs): transform the selection by some version of current flip/rotate matrix
-
-        D3D11_BOX copy_box;
-        copy_box.left = (int)tl.x;
-        copy_box.right = std::min(actual_texture_width, (int)br.x + 1);
-        copy_box.top = (int)tl.y;
-        copy_box.bottom = std::min(actual_texture_height, (int)br.y + 1);
-        copy_box.back = 1;
-        copy_box.front = 0;
-
-        int copy_w = copy_box.right - copy_box.left;
-        int copy_h = copy_box.bottom - copy_box.top;
-
-        if(copy_w < 1 || copy_h < 1) {
+        if(x1 < x0 || y1 < y0) {
             return E_BOUNDS;
         }
 
-        D3D11_TEXTURE2D_DESC desc;
-        image_texture->GetDesc(&desc);
+        out = m.sub_rect(static_cast<uint>(x0),
+                         static_cast<uint>(y0),
+                         static_cast<uint>(x1 - x0 + 1),
+                         static_cast<uint>(y1 - y0 + 1));
 
-        desc.Width = copy_w;
-        desc.Height = copy_h;
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.SampleDesc.Count = 1;
-        desc.SampleDesc.Quality = 0;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        desc.MiscFlags = 0;
-
-        ComPtr<ID3D11Texture2D> tex;
-        CHK_HR(d3d_device->CreateTexture2D(&desc, null, &tex));
-        D3D_SET_NAME(tex);
-
-        d3d_context->CopySubresourceRegion(tex.Get(), 0, 0, 0, 0, image_texture.Get(), 0, &copy_box);
-
-        // get dimensions of source texture
-
-        D3D11_TEXTURE2D_DESC source_desc;
-
-        tex->GetDesc(&source_desc);
-
-        // swap w/h if rotated 90/270 degrees
-
-        uint w = source_desc.Width;
-        uint h = source_desc.Height;
-
-        if(rotation == rotate_90 || rotation == rotate_270) {
-            std::swap(w, h);
+        if(!image::mapping_in_bounds(out, current_file->img.width, current_file->img.height)) {
+            LOG_ERROR(L"Selection mapping out of bounds");
+            return E_UNEXPECTED;
         }
-
-        // create staging texture for grabbing it into
-
-        ComPtr<ID3D11Texture2D> staging_texture;
-
-        CD3D11_TEXTURE2D_DESC staging_texture_desc(
-            DXGI_FORMAT_B8G8R8A8_UNORM, w, h, 1, 1, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
-
-        CHK_HR(d3d_device->CreateTexture2D(&staging_texture_desc, null, staging_texture.GetAddressOf()));
-
-        // create dest texture and rtv
-
-        CD3D11_TEXTURE2D_DESC texture_desc(
-            DXGI_FORMAT_B8G8R8A8_UNORM, w, h, 1, 1, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0);
-
-        ComPtr<ID3D11Texture2D> tex_2d;
-
-        CHK_HR(d3d_device->CreateTexture2D(&texture_desc, null, tex_2d.GetAddressOf()));
-
-        ComPtr<ID3D11RenderTargetView> rtv_2d;
-
-        CD3D11_RENDER_TARGET_VIEW_DESC rtv_desc(D3D11_RTV_DIMENSION_TEXTURE2D, DXGI_FORMAT_B8G8R8A8_UNORM);
-
-        CHK_HR(d3d_device->CreateRenderTargetView(tex_2d.Get(), &rtv_desc, rtv_2d.GetAddressOf()));
-
-        // create srv for source texture
-
-        CD3D11_SHADER_RESOURCE_VIEW_DESC srv_desc(tex.Get(), D3D11_SRV_DIMENSION_TEXTURE2D, DXGI_FORMAT_B8G8R8A8_UNORM);
-
-        ComPtr<ID3D11ShaderResourceView> srv;
-        CHK_HR(d3d_device->CreateShaderResourceView(tex.Get(), &srv_desc, srv.GetAddressOf()));
-
-        // setup query so we know when the copy is finished
-
-        // CD3D11_QUERY_DESC query_desc(D3D11_QUERY_EVENT);
-        // ComPtr<ID3D11Query> query;
-
-        // CHK_HR(d3d_device->CreateQuery(&query_desc, query.GetAddressOf()));
-
-        // copy it
-
-        CD3D11_VIEWPORT viewport(tex_2d.Get(), rtv_2d.Get());
-
-        d3d_context->OMSetRenderTargets(1, rtv_2d.GetAddressOf(), null);
-        d3d_context->RSSetViewports(1, &viewport);
-        d3d_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-        d3d_context->VSSetConstantBuffers(0, 1, constant_buffer.GetAddressOf());
-        d3d_context->VSSetShader(vertex_shader.Get(), null, 0);
-        d3d_context->PSSetConstantBuffers(0, 1, constant_buffer.GetAddressOf());
-        d3d_context->PSSetShader(copy_texture_shader.Get(), null, 0);
-        d3d_context->PSSetShaderResources(0, 1, srv.GetAddressOf());
-        d3d_context->PSSetSamplers(0, 1, sampler_state.GetAddressOf());
-        d3d_context->RSSetState(rasterizer_state.Get());
-        d3d_context->OMSetBlendState(null, null, 0xffffffff);
-
-        shader.texture_transform = get_texture_transform();
-
-        draw_rectangle({ 0, 0, static_cast<float>(w), static_cast<float>(h) }, viewport);
-
-        // d3d_context->End(query.Get());
-
-        // uint32 query_result;
-
-        // while(d3d_context->GetData(query.Get(), &query_result, sizeof(uint32), 0) != S_OK) {
-        //    // Sleep(0);
-        //}
-
-        d3d_context->CopyResource(staging_texture.Get(), tex_2d.Get());
-
-        *texture = staging_texture.Detach();
-
         return S_OK;
     }
 
@@ -1535,13 +1434,44 @@ namespace
 
     HRESULT open_clipboard(HWND owner)
     {
-        for(int retry = 0; retry < 20; ++retry) {
+        // other clipboard listeners (e.g. clipboard history) can hold it open for a few seconds
+        // after a big copy while they read every format, so keep trying for a while. Whoever
+        // has it open may be waiting for us to render the delayed PNG: WM_RENDERFORMAT is sent,
+        // so it's only delivered while this thread is in a message function - let sent
+        // messages through
+        ULONGLONG const deadline = GetTickCount64() + 5000;
+        for(int retry = 0; GetTickCount64() < deadline; ++retry) {
             if(OpenClipboard(owner)) {
+                if(retry != 0) {
+                    LOG_DEBUG(L"Opened the clipboard after {} retries", retry);
+                }
                 return S_OK;
             }
-            Sleep(5);
+            MsgWaitForMultipleObjects(0, null, FALSE, retry < 10 ? 5 : 20, QS_SENDMESSAGE);
+            MSG msg;
+            PeekMessageW(&msg, null, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
         }
         DWORD err = GetLastError();
+
+        // who's hogging it?
+        HWND holder = GetOpenClipboardWindow();
+        DWORD pid = 0;
+        if(holder != null) {
+            GetWindowThreadProcessId(holder, &pid);
+        }
+        std::wstring holder_name;
+        if(HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid); proc != null) {
+            wchar name[MAX_PATH]{};
+            DWORD len = MAX_PATH;
+            if(QueryFullProcessImageNameW(proc, 0, name, &len)) {
+                holder_name = name;
+            }
+            CloseHandle(proc);
+        }
+        LOG_ERROR(L"Can't open the clipboard, it's open in window {} (process {} {})",
+                  reinterpret_cast<uintptr_t>(holder),
+                  pid,
+                  holder_name);
         return err != 0 ? HRESULT_FROM_WIN32(err) : HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
     }
 
@@ -1603,27 +1533,28 @@ namespace
 
     HRESULT copy_selection()
     {
-        ComPtr<ID3D11Texture2D> tex;
-        CHK_HR(copy_selection_to_texture(tex.GetAddressOf()));
+        image::pixel_mapping m;
+        CHK_HR(selection_mapping(m));
 
-        D3D11_TEXTURE2D_DESC desc;
-        tex->GetDesc(&desc);
-
-        int w = desc.Width;
-        int h = desc.Height;
-
-        // copy the pixels
-
-        D3D11_MAPPED_SUBRESOURCE mapped_resource{};
-        CHK_HR(d3d_context->Map(tex.Get(), 0, D3D11_MAP_READ, 0, &mapped_resource));
-        DEFER(d3d_context->Unmap(tex.Get(), 0));
-
-        uint32 pitch = mapped_resource.RowPitch;
+        int w = static_cast<int>(m.width);
+        int h = static_cast<int>(m.height);
 
         size_t pixel_size = 4llu;
-        size_t pixel_buffer_size = pixel_size * (size_t)w * h;
+        size_t pixel_buffer_size = pixel_size * m.width * m.height;
 
-        byte *src = reinterpret_cast<byte *>(mapped_resource.pData);
+        int stride = (((w * 3) + 3) & -4);
+        uint64 dib_img_size64 = static_cast<uint64>(stride) * h;
+
+        // DIB sizes are 32 bit
+        if(m.width > INT_MAX / 4 || pixel_buffer_size + sizeof(BITMAPV5HEADER) > UINT32_MAX ||
+           dib_img_size64 + sizeof(BITMAPINFOHEADER) > UINT32_MAX) {
+            // TODO (chs): localize
+            set_message(std::format(L"{}x{} is too big to copy to the clipboard", w, h), 3);
+            return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
+        }
+
+        // DIBV5 + a copy for the PNG encoder + DIB
+        CHK_HR(check_can_allocate(pixel_buffer_size * 2 + dib_img_size64));
 
         // create CF_DIBV5 clipformat
 
@@ -1645,7 +1576,7 @@ namespace
         bmiv5->bV5Planes = 1;
         bmiv5->bV5BitCount = 32;
         bmiv5->bV5Compression = BI_RGB;
-        bmiv5->bV5SizeImage = 4 * w * h;
+        bmiv5->bV5SizeImage = static_cast<DWORD>(pixel_buffer_size);
         bmiv5->bV5RedMask = 0x00ff0000;
         bmiv5->bV5GreenMask = 0x0000ff00;
         bmiv5->bV5BlueMask = 0x000000ff;
@@ -1655,45 +1586,24 @@ namespace
 
         byte *pixels = dibv5_buffer + sizeof(BITMAPV5HEADER);
 
-        // copy into the DIB for the clipboard, swapping R, B channels
-        byte *row = pixels;
-        for(int y = 0; y < h; ++y) {
-            uint32 *s = reinterpret_cast<uint32 *>(src);
-            uint32 *d = reinterpret_cast<uint32 *>(row);
-            for(int x = 0; x < w; ++x) {
-                uint32 p = *s++;
-                uint32 r = (p >> 0) & 0xff;
-                uint32 g = (p >> 8) & 0xff;
-                uint32 b = (p >> 16) & 0xff;
-                uint32 a = (p >> 24) & 0xff;
-                r <<= 0;
-                g <<= 8;
-                b <<= 16;
-                a <<= 24;
-                *d++ = a | b | g | r;
-            }
-            src += pitch;
-            row += w * 4llu;
-        }
+        // the image pixels are BGRA, same as the DIBV5, so straight in (flipped/rotated as displayed)
+        image::copy_mapped(current_file->img, m, 0, 0, m.width, m.height, pixels, m.width * pixel_size);
 
         // the PNG encoder gets its own copy of the pixels
         auto pixels_copy = std::make_shared<byte[]>(pixel_buffer_size);
         memcpy(pixels_copy.get(), pixels, pixel_buffer_size);
 
-        GlobalUnlock(dibv5_data.h);
+        // create CF_DIB clipformat (24 bit BGR)
 
-        // create CF_DIB clipformat
-
-        int stride = (((w * 3) + 3) & -4);
-        int dib_img_size = stride * h;
-
-        size_t dib_buffer_size = sizeof(BITMAPINFOHEADER) + dib_img_size;
+        size_t dib_buffer_size = sizeof(BITMAPINFOHEADER) + dib_img_size64;
         hglobal_t dib_data(dib_buffer_size);
         if(dib_data.h == null) {
+            GlobalUnlock(dibv5_data.h);
             return E_OUTOFMEMORY;
         }
         byte *dib_buffer = reinterpret_cast<byte *>(GlobalLock(dib_data.h));
         if(dib_buffer == null) {
+            GlobalUnlock(dibv5_data.h);
             return HRESULT_FROM_WIN32(GetLastError());
         }
 
@@ -1706,29 +1616,25 @@ namespace
         bmi->biWidth = w;
         bmi->biHeight = -h;
         bmi->biPlanes = 1;
-        bmi->biSizeImage = dib_img_size;
+        bmi->biSizeImage = static_cast<DWORD>(dib_img_size64);
 
-        byte *dib_pixels = dib_buffer + sizeof(BITMAPINFOHEADER);
-
-        byte *dib_row = dib_pixels;
-        byte *dib_src = reinterpret_cast<byte *>(mapped_resource.pData);
+        byte *dib_row = dib_buffer + sizeof(BITMAPINFOHEADER);
+        byte const *src_row = pixels;
         for(int y = 0; y < h; ++y) {
-            uint32 *s = reinterpret_cast<uint32 *>(dib_src);
+            byte const *s = src_row;
             byte *d = dib_row;
             for(int x = 0; x < w; ++x) {
-                uint32 p = *s++;
-                byte r = (p >> 0) & 0xff;
-                byte g = (p >> 8) & 0xff;
-                byte b = (p >> 16) & 0xff;
-                *d++ = r;
-                *d++ = g;
-                *d++ = b;
+                *d++ = s[0];
+                *d++ = s[1];
+                *d++ = s[2];
+                s += 4;
             }
-            dib_src += mapped_resource.RowPitch;
+            src_row += w * pixel_size;
             dib_row += stride;
         }
 
         GlobalUnlock(dib_data.h);
+        GlobalUnlock(dibv5_data.h);
 
         // start encoding the PNG in the background (it's slow for big images)
 
@@ -1778,11 +1684,10 @@ namespace
             clipboard_png = png_job;
         }
 
-        // TODO (chs): localize 'x'
-        // TODO (chs): localize 'x', 'display resolution'
+        // TODO (chs): localize 'x', 'reduced'
         std::wstring copied = std::format(L"{} {}x{}", localize(IDS_COPIED), w, h);
         if(display_scale_percent() < 100) {
-            copied += std::format(L" (at display resolution, {}%)", display_scale_percent());
+            copied += std::format(L" (from the reduced image, {}%)", display_scale_percent());
         }
         set_message(copied, 3);
 
@@ -1989,8 +1894,8 @@ namespace
         flip_horiz = false;
         flip_vert = false;
         rotation = rotate_0;
-        texture_width = actual_texture_width;
-        texture_height = actual_texture_height;
+        texture_width = image_width;
+        texture_height = image_height;
         reset_zoom(settings.zoom_mode);
         current_rect = target_rect;
         clear_selection();
@@ -2182,6 +2087,9 @@ namespace
         image_texture_view.Reset();
         image_texture.Reset();
 
+        big_tiles.release_gpu();
+        tile_draw_list.clear();
+
         text_fg_brush.Reset();
         text_outline_brush.Reset();
         text_bg_brush.Reset();
@@ -2224,7 +2132,7 @@ namespace
         }
         ComPtr<ID3D11Texture2D> new_texture;
         ComPtr<ID3D11ShaderResourceView> new_srv;
-        CHK_HR(create_texture(d3d_device.Get(), d3d_context.Get(), &new_texture, &new_srv, current_file->img));
+        CHK_HR(create_texture(d3d_device.Get(), d3d_context.Get(), &new_texture, &new_srv, current_file));
         image_texture = new_texture;
         image_texture_view = new_srv;
         D3D_SET_NAME(image_texture);
@@ -2619,6 +2527,7 @@ namespace
             f.is_cache_load = true;
             f.view_count = 0;
             CHK_HR(image::decode(&f));
+            big_tiles.clear();
             clipboard_image_file = std::move(f);
             clipboard_image_file.img.pixels = clipboard_image_file.pixels.data();
             return show_image(&clipboard_image_file);
@@ -3576,21 +3485,27 @@ namespace
             return E_NOT_VALID_STATE;
         }
 
-        ComPtr<ID3D11Texture2D> tex;
-        CHK_HR(copy_selection_to_texture(tex.GetAddressOf()));
+        image::pixel_mapping m;
+        CHK_HR(selection_mapping(m));
 
-        D3D11_TEXTURE2D_DESC desc;
-        tex->GetDesc(&desc);
-        int width = desc.Width;
-        int height = desc.Height;
+        uint width = m.width;
+        uint height = m.height;
+        uint64 pitch = 4llu * width;
+
+        // copy it first: the current image may be the one it's going into
+        std::vector<byte> pixels;
+        CHK_HR(resize_buffer(pixels, pitch * height));
+        image::copy_mapped(current_file->img, m, 0, 0, width, height, pixels.data(), pitch);
 
         select_active = false;
+
+        big_tiles.clear();
 
         image::image_file &f = clipboard_image_file;
 
         f.is_clipboard = true;
         f.bytes.clear();
-        f.pixels.clear();
+        f.pixels = std::move(pixels);
         f.filename = localize(IDS_CROPPED_FILENAME);
         f.hresult = S_OK;
         f.index = -1;
@@ -3602,18 +3517,12 @@ namespace
         f.source_height = height;
         f.downscaled_on_load = false;
 
-        D3D11_MAPPED_SUBRESOURCE mapped_resource{};
-        CHK_HR(d3d_context->Map(tex.Get(), 0, D3D11_MAP_READ, 0, &mapped_resource));
-        DEFER(d3d_context->Unmap(tex.Get(), 0));
-
-        CHK_HR(resize_buffer(f.pixels, static_cast<uint64>(mapped_resource.RowPitch) * height));
-
-        memcpy(f.pixels.data(), mapped_resource.pData, f.pixels.size());
-
         f.img.pixels = f.pixels.data();
         f.img.width = width;
         f.img.height = height;
-        f.img.row_pitch = mapped_resource.RowPitch;
+        f.img.row_pitch = static_cast<uint>(pitch);
+
+        CHK_HR(image::make_overview(&f));
 
         clear_selection();
 
@@ -3711,12 +3620,6 @@ namespace
             }
 
             texel_pos = vec2::rotate(ts, texel_pos, rotation);
-
-            // the texture may be smaller than the image if the image was too big for the GPU
-            if(actual_texture_width != 0 && actual_texture_height != 0) {
-                texel_pos.x *= static_cast<float>(current_file->img.width) / actual_texture_width;
-                texel_pos.y *= static_cast<float>(current_file->img.height) / actual_texture_height;
-            }
 
             byte const *pixel{ null };
             (void)current_file->img.get_pixel(static_cast<uint>(texel_pos.x), static_cast<uint>(texel_pos.y), pixel);
@@ -3843,7 +3746,8 @@ namespace
         }
         d3d_context->Unmap(staging.Get(), 0);
 
-        return image::save(path, pixels.data(), desc.Width, desc.Height, pitch, false, false, rotate_0);
+        image::image_t shot{ pixels.data(), desc.Width, desc.Height, pitch };
+        return image::save(path, shot, image::pixel_mapping::identity(desc.Width, desc.Height));
     }
 
 #endif
@@ -3955,6 +3859,28 @@ namespace
             r.h = std::floor(r.h);
 
             draw_rectangle(r, viewport);
+
+            // full resolution tiles over the overview if the image is too big for one texture
+
+            tiles::view_t tile_view;
+            tile_view.image_rect = r;
+            tile_view.viewport_width = viewport.Width;
+            tile_view.viewport_height = viewport.Height;
+            tile_view.texture_transform = shader.texture_transform;
+            tile_view.rotated = rotation == rotate_90 || rotation == rotate_270;
+
+            CHK_HR(big_tiles.update(d3d_device.Get(), d3d_context.Get(), tile_view, tile_draw_list));
+
+            if(!tile_draw_list.empty()) {
+                matrix image_transform = shader.texture_transform;
+                for(auto const &item : tile_draw_list) {
+                    shader.texture_transform = item.texture_transform;
+                    d3d_context->PSSetShaderResources(0, 1, &item.srv);
+                    draw_rectangle(item.screen_rect, viewport);
+                }
+                shader.texture_transform = image_transform;
+                d3d_context->PSSetShaderResources(0, 1, image_texture_view.GetAddressOf());
+            }
 
             // draw selection overlay and selection outline
 
@@ -4139,6 +4065,11 @@ namespace
             return "copy_flash";
         }
 
+        // ready tiles are uploaded a few per frame
+        if(big_tiles.upload_pending()) {
+            return "tile_upload";
+        }
+
         // banner message fading out (+ a little so the last, fully transparent, frame gets drawn)
         if(!current_message.empty() && message_fade_time > 0 &&
            (app_timer.wall_time() - message_timestamp) < (message_fade_time + 0.1)) {
@@ -4269,9 +4200,7 @@ namespace
         if(current_file == null) {
             return E_NOT_VALID_STATE;
         }
-        image::image_t const &img = current_file->img;
-        CHK_HR(image::save(
-            filename, img.pixels, img.width, img.height, img.row_pitch, flip_horiz, flip_vert, rotation));
+        CHK_HR(image::save(filename, current_file->img, display_mapping()));
 
         FILETIME now;
         GetSystemTimeAsFileTime(&now);
@@ -4961,6 +4890,9 @@ namespace
 
     void OnDestroy(HWND hwnd)
     {
+        // tile workers read the current image's pixels
+        big_tiles.shutdown();
+
         // must be revoked before the window goes away
         file_dropper.TerminateDragDropHelper();
 
@@ -5293,7 +5225,7 @@ namespace
         std::string idle_json()
         {
             bool idle = loading_files.empty() && !folder_scan_pending() && rect_settled() && !copy_flashing &&
-                        IsWindowVisible(window) && !device_retry_pending;
+                        IsWindowVisible(window) && !device_retry_pending && !big_tiles.loading();
             return ok_response(json_object{}
                                    .add("idle", idle)
                                    .add("loading", static_cast<uint64>(loading_files.size()))
@@ -5307,7 +5239,8 @@ namespace
                                    .add("animating_reason", animating_reason() ? animating_reason() : "")
                                    .add("redraw_requested", redraw_requested)
                                    .add("present_occluded", present_occluded)
-                                   .add("device_retry_pending", device_retry_pending));
+                                   .add("device_retry_pending", device_retry_pending)
+                                   .add("tiles_loading", big_tiles.loading()));
         }
 
         //////////////////////////////////////////////////////////////////////
@@ -5345,7 +5278,9 @@ namespace
                 .add("in_sizemove", s_in_sizemove);
 
             json_object view;
-            view.add("texture_width", texture_width)
+            view.add("image_width", image_width)
+                .add("image_height", image_height)
+                .add("texture_width", texture_width)
                 .add("texture_height", texture_height)
                 .add("actual_texture_width", actual_texture_width)
                 .add("actual_texture_height", actual_texture_height)
@@ -5428,7 +5363,26 @@ namespace
             return ok_response(json_object{}
                                    .add_raw("window", win.str())
                                    .add_raw("current_file", image_file_json(current_file))
-                                   .add_raw("view", view.str())
+                                   .add_raw("tiles", [&]() {
+                    tiles::stats_t t = big_tiles.stats();
+                    return json_object{}
+                        .add("level", t.level)
+                        .add("visible", t.visible)
+                        .add("visible_resident", t.visible_resident)
+                        .add("resident", t.resident)
+                        .add("queued", t.queued)
+                        .add("in_flight", t.in_flight)
+                        .add("ready", t.ready)
+                        .add("drawn", t.drawn)
+                        .add("vram_bytes", t.vram_bytes)
+                        .add("vram_budget", t.vram_budget)
+                        .add("uploads", t.uploads)
+                        .add("evictions", t.evictions)
+                        .add("discarded", t.discarded)
+                        .add("loading", big_tiles.loading())
+                        .str();
+                }())
+                .add_raw("view", view.str())
                                    .add_raw("selection", sel.str())
                                    .add_raw("folder", folder.str())
                                    .add_raw("cache", cache.str())
@@ -6124,6 +6078,10 @@ namespace
             on_prefetch_size(reinterpret_cast<image::image_file *>(lParam));
             break;
 
+        case app::WM_TILE_READY:
+            redraw_requested = true;
+            break;
+
         case app::WM_RELAUNCH_AS_ADMIN: {
             relaunch_as_admin = true;
             DestroyWindow(window);
@@ -6207,6 +6165,9 @@ namespace
             }
 
             if(f != null && f->is_decoded()) {
+                if(f == current_file) {
+                    big_tiles.clear();
+                }
                 HRESULT hr = image::apply_orientation(f);
                 if(FAILED(hr)) {
                     LOG_ERROR(L"Can't apply EXIF orientation to {}: {}", filename, windows_error_message(hr));
@@ -6226,6 +6187,9 @@ namespace
 
     HRESULT show_image(image::image_file *f)
     {
+        // the tile workers may be reading the old current image
+        big_tiles.clear();
+
         rotation = rotate_0;
 
         current_file = f;
@@ -6253,7 +6217,7 @@ namespace
 
         // or hresult from create_texture
         if(SUCCEEDED(hr)) {
-            hr = create_texture(d3d_device.Get(), d3d_context.Get(), &new_texture, &new_srv, f->img);
+            hr = create_texture(d3d_device.Get(), d3d_context.Get(), &new_texture, &new_srv, f);
         }
 
         // set texture as current
@@ -6280,8 +6244,15 @@ namespace
             actual_texture_width = image_texture_desc.Width;
             actual_texture_height = image_texture_desc.Height;
 
-            texture_width = actual_texture_width;
-            texture_height = actual_texture_height;
+            // layout is in image pixels, the texture is just stretched over it (and tiles
+            // drawn on top if it's smaller)
+            image_width = static_cast<int>(f->img.width);
+            image_height = static_cast<int>(f->img.height);
+
+            big_tiles.set_image(f->img, actual_texture_width, actual_texture_height);
+
+            texture_width = image_width;
+            texture_height = image_height;
 
             reset_transform();
 
@@ -6536,6 +6507,8 @@ namespace
                                         null,
                                         app::instance,
                                         null));
+
+        CHK_HR(big_tiles.init(hwnd, app::WM_TILE_READY));
 
         CHK_HR(hotkeys::load());
 

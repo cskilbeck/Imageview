@@ -190,6 +190,17 @@ python tools/ivctl.py launch --fresh       # add --release to test the Release b
   - Old build saves `huge_17000x100` as 16384×96 (rotated 96×16384) and `tall_100x20000` as 81×16384.
   - New build saves 17000×100, 100×17000 and 100×20000.
   - A 17000×17000 image falls back to 16384² with the title "17000x17000 (shown at 96%)".
+- **Follow-up (tiled rendering, supersedes the 1 GB limit and display-resolution copy):**
+  - Investigation: 16384 is the D3D11/D3D12 hardware feature-level limit (RTX 3080 Ti rejects 16385 with `E_INVALIDARG`, WARP accepts 32768; D2D on hardware is also 16384). WIC decodes far beyond it (pixel-exact up to 33000², 4.06 GiB) as long as `CopyPixels` is called in strips (its buffer size is a UINT). WIC can't open files over 4 GB.
+  - Pixels kept at full resolution up to half of physical RAM (min 1 GB); bigger images are scaled just enough to fit (not to 16384). Decode is in strips; EXIF orientation is done by `copy_mapped` (no WIC flip rotator, no 4 GB limit).
+  - `image::pixel_mapping` describes any flip/rotate/crop. `display_mapping()` derives it from the shader's texture transform, so save, copy and crop (now CPU, from the full-resolution pixels) always match the screen. Save pulls strips from a `mapped_source` (an `IWICBitmapSource`) through `WriteSource`, so >4 GB images save.
+  - Layout is in image pixels (`texture_width/height` = image size). The overview (area-averaged, ≤ 16384, made on the loader thread) is drawn as before; `src/tiles.cpp` draws 2048 px tiles (16 px gutter, 4 mips) over it when the image is shown bigger than the overview. Level L tiles are box-downscaled by 2^L on worker threads, uploaded ≤ 4 per frame, a ring around the visible ones is prefetched, 512 MB VRAM budget with LRU eviction (visible tiles never evicted), nearby-level tiles are drawn under the current level while it arrives. Tiles are cleared before anything frees/replaces the current pixels (show, paste, crop, EXIF prompt/setting, shutdown) and dropped on device loss.
+  - Clipboard copies refuse > 4 GB (DIB sizes are 32 bit). `open_clipboard` retries for up to 5 s, letting sent messages (`WM_RENDERFORMAT` for our delayed PNG) through, and logs who holds it on failure; paste uses it (it used to call `OpenClipboard` once, which failed after big copies while another process read them).
+  - Automation: `state.tiles` (level, visible/resident counts, queue, VRAM), `state.view.image_width/height`, `idle.tiles_loading` (`wait_idle` waits for visible tiles).
+- **Follow-up result:**
+  - 33000² (4.06 GiB) loads at full resolution in ~8 s. Screenshot check of every screen pixel against the coordinate-encoded image: exact at 1:1 and 1.21× under all 8 flip/rotate combinations, within tolerance zoomed out (29/29). 100000×4000 at levels 1 and 2, plain and rotated (14/14).
+  - Save/copy/crop bit-identical to the old GPU/WIC paths for 10 flip/rotate combinations. Rotated 4 GiB PNG save 18 s, JPEG 3 s, pixel checked. JPEG/BMP/TIFF/PNG of a rotated 40000×100 correct.
+  - Device lost, panning (ring already resident), navigating away mid-load ×6, crop of a crop mid-load, 70000×4000 crop stays tiled, 640 MB copy + paste while the clipboard image is current, EXIF setting change mid-load, and quit mid-load all pass (paste 4/4 after the clipboard fix). No D3D11 debug-layer messages captured in a Debug-build session.
 
 ### [x] IV-13 Drag/drop: effect not set, leaks, wrong unlock handle, `delete this` on a static
 - **Where:** `drag_drop.h` `CDragDropHelper::DragEnter/DragOver/Drop/Release`, plus `file_dropper` global.

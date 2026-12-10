@@ -17,9 +17,7 @@ namespace
 
     //////////////////////////////////////////////////////////////////////
 
-    // d3d11 specifies 16384 as max texture dimension
-
-    uint max_texture_size = 16384;
+    using imageview::image::max_texture_size;
 
     // output format is fixed so this is too
 
@@ -105,71 +103,157 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
-    // images are kept at full resolution (so save is lossless) unless the decoded pixels would
-    // be bigger than this, in which case they're downscaled to max_texture_size when loaded
+    // images are kept at full resolution (so save, copy etc are lossless) unless the decoded
+    // pixels would be bigger than half the physical memory (at least 1GB), in which case
+    // they're downscaled just enough to fit when loaded
 
-    uint64 const max_full_res_bytes = 1llu << 30;
+    uint64 max_full_res_bytes()
+    {
+        static uint64 const limit = []() {
+            uint64 const min_limit = 1llu << 30;
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof(ms);
+            if(!GlobalMemoryStatusEx(&ms)) {
+                return min_limit;
+            }
+            return std::max(min_limit, ms.ullTotalPhys / 2);
+        }();
+        return limit;
+    }
 
     SIZE decoded_dimensions(SIZE const &s)
     {
-        if(bytes_per_row(s.cx) * s.cy > max_full_res_bytes) {
-            return constrain_dimensions(s);
+        uint64 bytes = bytes_per_row(s.cx) * s.cy;
+        uint64 limit = max_full_res_bytes();
+        if(bytes <= limit) {
+            return s;
         }
-        return s;
+        double f = sqrt(static_cast<double>(limit) / static_cast<double>(bytes));
+        return { std::max(1L, static_cast<LONG>(s.cx * f)), std::max(1L, static_cast<LONG>(s.cy * f)) };
     }
 
     //////////////////////////////////////////////////////////////////////
-    // area-averaging downscale of BGRA pixels, for textures bigger than the GPU can handle
+    // size of the overview (see make_overview) for an image this big, 0 if it doesn't need one
 
-    HRESULT downscale_pixels(imageview::image::image_t const &src,
-                             uint dst_w,
-                             uint dst_h,
-                             std::vector<byte> &dst,
-                             uint &dst_pitch)
+    uint64 overview_bytes(SIZE const &s)
     {
-        dst_pitch = static_cast<uint>(bytes_per_row(dst_w));
-        CHK_HR(imageview::resize_buffer(dst, static_cast<uint64>(dst_pitch) * dst_h));
-
-        double const sx = static_cast<double>(src.width) / dst_w;
-        double const sy = static_cast<double>(src.height) / dst_h;
-
-        for(uint dy = 0; dy < dst_h; ++dy) {
-
-            double const y0 = dy * sy;
-            double const y1 = std::min<double>(src.height, (dy + 1) * sy);
-
-            byte *out = dst.data() + static_cast<size_t>(dst_pitch) * dy;
-
-            for(uint dx = 0; dx < dst_w; ++dx) {
-
-                double const x0 = dx * sx;
-                double const x1 = std::min<double>(src.width, (dx + 1) * sx);
-
-                double acc[4]{};
-                double total = 0;
-
-                for(uint y = static_cast<uint>(y0); y < y1; ++y) {
-
-                    double wy = std::min<double>(y + 1, y1) - std::max<double>(y, y0);
-                    byte const *row = src.pixels + static_cast<size_t>(src.row_pitch) * y;
-
-                    for(uint x = static_cast<uint>(x0); x < x1; ++x) {
-
-                        double w = wy * (std::min<double>(x + 1, x1) - std::max<double>(x, x0));
-                        byte const *p = row + x * 4llu;
-                        for(int c = 0; c < 4; ++c) {
-                            acc[c] += p[c] * w;
-                        }
-                        total += w;
-                    }
-                }
-                for(int c = 0; c < 4; ++c) {
-                    *out++ = static_cast<byte>(std::clamp(acc[c] / std::max(total, 1e-9) + 0.5, 0.0, 255.0));
-                }
-            }
+        if(static_cast<uint>(s.cx) <= max_texture_size && static_cast<uint>(s.cy) <= max_texture_size) {
+            return 0;
         }
-        return S_OK;
+        SIZE o = constrain_dimensions(s);
+        return bytes_per_row(o.cx) * o.cy;
     }
+
+    //////////////////////////////////////////////////////////////////////
+    // decode/encode in strips of about this many bytes (WIC's CopyPixels can't do more than 4GB in one go)
+
+    uint64 constexpr strip_bytes = 256llu << 20;
+
+    uint rows_per_strip(uint64 pitch, uint height)
+    {
+        return static_cast<uint>(std::clamp<uint64>(strip_bytes / std::max(pitch, 1llu), 1, std::max(height, 1u)));
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // a WIC bitmap source which serves a pixel_mapping of an image_t (flipped/rotated/cropped)
+    // without copying it, so the encoders can pull pixels from it in strips
+
+    struct mapped_source : IWICBitmapSource
+    {
+        LONG refs{ 1 };
+        imageview::image::image_t src;
+        imageview::image::pixel_mapping m;
+
+        mapped_source(imageview::image::image_t const &s, imageview::image::pixel_mapping const &mapping)
+            : src(s), m(mapping)
+        {
+        }
+
+        virtual ~mapped_source() = default;
+
+        STDMETHODIMP QueryInterface(REFIID riid, void **ppv) override
+        {
+            if(ppv == null) {
+                return E_POINTER;
+            }
+            if(riid == __uuidof(IUnknown) || riid == __uuidof(IWICBitmapSource)) {
+                *ppv = static_cast<IWICBitmapSource *>(this);
+                AddRef();
+                return S_OK;
+            }
+            *ppv = null;
+            return E_NOINTERFACE;
+        }
+
+        STDMETHODIMP_(ULONG) AddRef() override
+        {
+            return InterlockedIncrement(&refs);
+        }
+
+        STDMETHODIMP_(ULONG) Release() override
+        {
+            LONG r = InterlockedDecrement(&refs);
+            if(r == 0) {
+                delete this;
+            }
+            return r;
+        }
+
+        STDMETHODIMP GetSize(UINT *w, UINT *h) override
+        {
+            if(w == null || h == null) {
+                return E_POINTER;
+            }
+            *w = m.width;
+            *h = m.height;
+            return S_OK;
+        }
+
+        STDMETHODIMP GetPixelFormat(WICPixelFormatGUID *format) override
+        {
+            if(format == null) {
+                return E_POINTER;
+            }
+            *format = GUID_WICPixelFormat32bppBGRA;
+            return S_OK;
+        }
+
+        STDMETHODIMP GetResolution(double *dpi_x, double *dpi_y) override
+        {
+            if(dpi_x == null || dpi_y == null) {
+                return E_POINTER;
+            }
+            *dpi_x = 96;
+            *dpi_y = 96;
+            return S_OK;
+        }
+
+        STDMETHODIMP CopyPalette(IWICPalette *) override
+        {
+            return WINCODEC_ERR_PALETTEUNAVAILABLE;
+        }
+
+        STDMETHODIMP CopyPixels(WICRect const *rect, UINT stride, UINT buffer_size, BYTE *buffer) override
+        {
+            WICRect r{ 0, 0, static_cast<INT>(m.width), static_cast<INT>(m.height) };
+            if(rect != null) {
+                r = *rect;
+            }
+            if(buffer == null) {
+                return E_INVALIDARG;
+            }
+            if(r.X < 0 || r.Y < 0 || r.Width <= 0 || r.Height <= 0 ||
+               static_cast<uint64>(r.X) + r.Width > m.width || static_cast<uint64>(r.Y) + r.Height > m.height) {
+                return E_INVALIDARG;
+            }
+            uint64 row_bytes = static_cast<uint64>(r.Width) * 4;
+            if(stride < row_bytes || static_cast<uint64>(stride) * (r.Height - 1) + row_bytes > buffer_size) {
+                return WINCODEC_ERR_INSUFFICIENTBUFFER;
+            }
+            imageview::image::copy_mapped(src, m, r.X, r.Y, r.Width, r.Height, buffer, stride);
+            return S_OK;
+        }
+    };
 
     //////////////////////////////////////////////////////////////////////
     // scan WIC supported file types for Decode or Encode
@@ -301,6 +385,225 @@ namespace imageview::image
 
     //////////////////////////////////////////////////////////////////////
 
+    //////////////////////////////////////////////////////////////////////
+
+    pixel_mapping pixel_mapping::from_exif(uint w, uint h, uint16 orientation)
+    {
+        int64 const r = static_cast<int64>(w) - 1;    // rightmost column
+        int64 const b = static_cast<int64>(h) - 1;    // bottom row
+
+        pixel_mapping m = identity(w, h);
+
+        switch(orientation) {
+        case PHOTO_ORIENTATION_FLIPHORIZONTAL:    // 2: mirrored
+            m.x0 = r;
+            m.xx = -1;
+            break;
+        case PHOTO_ORIENTATION_ROTATE180:    // 3
+            m.x0 = r;
+            m.xx = -1;
+            m.y0 = b;
+            m.yy = -1;
+            break;
+        case PHOTO_ORIENTATION_FLIPVERTICAL:    // 4
+            m.y0 = b;
+            m.yy = -1;
+            break;
+        case PHOTO_ORIENTATION_TRANSPOSE:    // 5: out(x, y) = in(y, x)
+            m = { 0, 0, 0, 1, 1, 0, h, w };
+            break;
+        case PHOTO_ORIENTATION_ROTATE270:    // 6: needs rotating 90 clockwise: out(x, y) = in(y, b - x)
+            m = { 0, b, 0, 1, -1, 0, h, w };
+            break;
+        case PHOTO_ORIENTATION_TRANSVERSE:    // 7: out(x, y) = in(r - y, b - x)
+            m = { r, b, 0, -1, -1, 0, h, w };
+            break;
+        case PHOTO_ORIENTATION_ROTATE90:    // 8: needs rotating 90 anticlockwise: out(x, y) = in(r - y, x)
+            m = { r, 0, 0, -1, 1, 0, h, w };
+            break;
+        default:
+            break;
+        }
+        return m;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
+    bool mapping_in_bounds(pixel_mapping const &m, uint src_w, uint src_h)
+    {
+        if(m.width == 0 || m.height == 0) {
+            return false;
+        }
+        int64 const ex = static_cast<int64>(m.width) - 1;
+        int64 const ey = static_cast<int64>(m.height) - 1;
+        int64 const corners[4][2] = { { 0, 0 }, { ex, 0 }, { 0, ey }, { ex, ey } };
+        for(auto const &c : corners) {
+            int64 sx = m.x0 + m.xx * c[0] + m.xy * c[1];
+            int64 sy = m.y0 + m.yx * c[0] + m.yy * c[1];
+            if(sx < 0 || sy < 0 || sx >= src_w || sy >= src_h) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
+    void copy_mapped(image_t const &src, pixel_mapping const &m, uint x, uint y, uint w, uint h, byte *dst, size_t dst_pitch)
+    {
+        int64 const pitch = src.row_pitch;
+
+        auto source = [&](uint64 ox, uint64 oy) {
+            int64 sx = m.x0 + m.xx * static_cast<int64>(ox) + m.xy * static_cast<int64>(oy);
+            int64 sy = m.y0 + m.yx * static_cast<int64>(ox) + m.yy * static_cast<int64>(oy);
+            return src.pixels + sy * pitch + sx * 4;
+        };
+
+        // rows of the output are rows of the source
+
+        if(m.yx == 0 && m.xx == 1) {
+            for(uint r = 0; r < h; ++r) {
+                memcpy(dst + dst_pitch * r, source(x, y + r), w * 4llu);
+            }
+            return;
+        }
+
+        if(m.yx == 0 && m.xx == -1) {
+            for(uint r = 0; r < h; ++r) {
+                uint32 const *s = reinterpret_cast<uint32 const *>(source(x, y + r));
+                uint32 *d = reinterpret_cast<uint32 *>(dst + dst_pitch * r);
+                for(uint i = 0; i < w; ++i) {
+                    *d++ = *s--;
+                }
+            }
+            return;
+        }
+
+        // rows of the output are columns of the source: do it in blocks to be kind to the cache
+
+        int64 const step = m.xx * 4 + m.yx * pitch;
+
+        uint constexpr block = 64;
+
+        for(uint by = 0; by < h; by += block) {
+            uint bh = std::min(block, h - by);
+            for(uint bx = 0; bx < w; bx += block) {
+                uint bw = std::min(block, w - bx);
+                for(uint r = 0; r < bh; ++r) {
+                    byte const *s = source(x + bx, y + by + r);
+                    uint32 *d = reinterpret_cast<uint32 *>(dst + dst_pitch * (by + r)) + bx;
+                    for(uint i = 0; i < bw; ++i) {
+                        *d++ = *reinterpret_cast<uint32 const *>(s);
+                        s += step;
+                    }
+                }
+            }
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // area-averaging downscale of BGRA pixels (separable: sum source rows into a float row,
+    // then sum spans of that)
+
+    HRESULT downscale_pixels(image_t const &src, uint dst_w, uint dst_h, std::vector<byte> &dst, uint &dst_pitch)
+    {
+        if(dst_w == 0 || dst_h == 0 || dst_w > src.width || dst_h > src.height) {
+            return E_INVALIDARG;
+        }
+
+        dst_pitch = static_cast<uint>(bytes_per_row(dst_w));
+        CHK_HR(resize_buffer(dst, static_cast<uint64>(dst_pitch) * dst_h));
+
+        std::vector<float> acc;
+        acc.resize(src.width * 4llu);
+
+        double const sx = static_cast<double>(src.width) / dst_w;
+        double const sy = static_cast<double>(src.height) / dst_h;
+
+        for(uint dy = 0; dy < dst_h; ++dy) {
+
+            double const y0 = dy * sy;
+            double const y1 = std::min<double>(src.height, (dy + 1) * sy);
+
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            float total_y = 0;
+
+            for(uint y = static_cast<uint>(y0); y < y1; ++y) {
+                float wy = static_cast<float>(std::min<double>(y + 1, y1) - std::max<double>(y, y0));
+                if(wy <= 0) {
+                    continue;
+                }
+                byte const *row = src.pixels + static_cast<size_t>(src.row_pitch) * y;
+                float *a = acc.data();
+                size_t const n = src.width * 4llu;
+                for(size_t i = 0; i < n; ++i) {
+                    a[i] += wy * row[i];
+                }
+                total_y += wy;
+            }
+
+            byte *out = dst.data() + static_cast<size_t>(dst_pitch) * dy;
+
+            for(uint dx = 0; dx < dst_w; ++dx) {
+
+                double const x0 = dx * sx;
+                double const x1 = std::min<double>(src.width, (dx + 1) * sx);
+
+                float sum[4]{};
+                float total_x = 0;
+
+                for(uint x = static_cast<uint>(x0); x < x1; ++x) {
+                    float wx = static_cast<float>(std::min<double>(x + 1, x1) - std::max<double>(x, x0));
+                    if(wx <= 0) {
+                        continue;
+                    }
+                    float const *a = acc.data() + x * 4llu;
+                    for(int c = 0; c < 4; ++c) {
+                        sum[c] += wx * a[c];
+                    }
+                    total_x += wx;
+                }
+                float scale = 1.0f / std::max(total_x * total_y, 1e-9f);
+                for(int c = 0; c < 4; ++c) {
+                    *out++ = static_cast<byte>(std::clamp(sum[c] * scale + 0.5f, 0.0f, 255.0f));
+                }
+            }
+        }
+        return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
+    HRESULT make_overview(image_file *file)
+    {
+        if(file == null || !file->is_decoded()) {
+            return E_INVALIDARG;
+        }
+        image_t const &img = file->img;
+
+        file->overview_pixels.clear();
+        file->overview_pixels.shrink_to_fit();
+        file->overview = {};
+
+        if(img.width <= max_texture_size && img.height <= max_texture_size) {
+            return S_OK;
+        }
+
+        SIZE s = constrain_dimensions(SIZE{ static_cast<LONG>(img.width), static_cast<LONG>(img.height) });
+
+        LOG_INFO(L"Overview of {} is {}x{} ({}x{})", file->filename, s.cx, s.cy, img.width, img.height);
+
+        image_t o{};
+        o.width = s.cx;
+        o.height = s.cy;
+        CHK_HR(downscale_pixels(img, o.width, o.height, file->overview_pixels, o.row_pitch));
+        o.pixels = file->overview_pixels.data();
+        file->overview = o;
+        return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
     HRESULT init_filetypes()
     {
         CHK_HR(enum_codecs(WICEncoder, save_filetypes));
@@ -342,7 +645,7 @@ namespace imageview::image
         width = s.cx;
         height = s.cy;
 
-        total_size = bytes_per_row(s.cx) * s.cy;
+        total_size = bytes_per_row(s.cx) * s.cy + overview_bytes(s);
 
         return S_OK;
     }
@@ -396,8 +699,12 @@ namespace imageview::image
             return E_FAIL;
         }
 
+        uint64 const total = bytes_per_row(w) * h;
+        if(total > UINT32_MAX) {
+            return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
+        }
         UINT stride = static_cast<UINT>(bytes_per_row(w));
-        UINT img_size = stride * h;
+        UINT img_size = static_cast<UINT>(total);
         CHK_HR(frame->WritePixels(h, stride, img_size, const_cast<BYTE *>(pixels)));
 
         CHK_HR(frame->Commit());
@@ -461,6 +768,7 @@ namespace imageview::image
             return E_INVALIDARG;
         }
 
+        // WIC can't open anything bigger than 4GB (IWICStream::InitializeFromMemory takes a DWORD)
         if(file_size > UINT32_MAX) {
             return HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
         }
@@ -489,7 +797,7 @@ namespace imageview::image
 
         // get EXIF tag for image orientation
 
-        WICBitmapTransformOptions transform = WICBitmapTransformRotate0;
+        bool apply_exif = false;
 
         file->exif_orientation = PHOTO_ORIENTATION_NORMAL;
         file->orientation_pending = false;
@@ -522,7 +830,7 @@ namespace imageview::image
                     // decode as-is, the UI thread asks when (if) it's shown, see apply_orientation()
                     file->orientation_pending = true;
                 } else {
-                    transform = convert_exif_to_wic_transform(file->exif_orientation);
+                    apply_exif = true;
                 }
             }
         }
@@ -534,7 +842,7 @@ namespace imageview::image
         ComPtr<IWICBitmapSource> bmp_src;
         CHK_HR(frame.As(&bmp_src));
 
-        // 1. rescale if src image exceeds max_texture_size
+        // 1. rescale if the decoded image would be too big to keep in memory
 
         uint w, h;
 
@@ -547,10 +855,14 @@ namespace imageview::image
         file->source_height = h;
         file->downscaled_on_load = dst_size.cx != src_size.cx || dst_size.cy != src_size.cy;
 
-        if(dst_size.cx != src_size.cx || dst_size.cy != src_size.cy) {
+        if(file->downscaled_on_load) {
 
-            LOG_DEBUG(
-                L"Rescaling {} from {}x{} to {}x{}", file->filename, src_size.cx, src_size.cy, dst_size.cx, dst_size.cy);
+            LOG_INFO(L"Rescaling {} from {}x{} to {}x{} (too big to keep at full resolution)",
+                     file->filename,
+                     src_size.cx,
+                     src_size.cy,
+                     dst_size.cx,
+                     dst_size.cy);
 
             ComPtr<IWICBitmapScaler> scaler;
             CHK_HR(wic->CreateBitmapScaler(&scaler));
@@ -590,58 +902,6 @@ namespace imageview::image
             bmp_src.Attach(fmt_converter.Detach());
         }
 
-        // 3. apply exif transform if necessary
-
-        if(transform != WICBitmapTransformRotate0) {
-
-            // pre-decode the pixels as recommended here
-            // https://docs.microsoft.com/en-us/windows/win32/api/wincodec/nn-wincodec-iwicbitmapfliprotator
-
-            // "IWICBitmapFipRotator requests data on a per-pixel basis, while WIC codecs provide data
-            // on a per-scanline basis. This causes the fliprotator object to exhibit n² behavior if
-            // there is no buffering. This occurs because each pixel in the transformed image requires
-            // an entire scanline to be decoded in the file. It is recommended that you buffer the image
-            // using IWICBitmap, or flip/rotate the image using Direct2D."
-
-            // TODO(chs): ditch this and just maintain the transform as a member of the image struct,
-            // although that makes drawing/copying from it more of a hassle
-
-            uint64 pitch = bytes_per_row(dst_size.cx);
-
-            if(pitch * dst_size.cy >= UINT32_MAX) {
-                return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
-            }
-
-            ComPtr<IWICBitmap> decoded_src;
-            CHK_HR(
-                wic_factory->CreateBitmap(dst_size.cx, dst_size.cy, dst_format, WICBitmapCacheOnDemand, &decoded_src));
-
-            // decode the image as-is into decoded_src
-            {
-                ComPtr<IWICBitmapLock> lock;
-                CHK_HR(decoded_src->Lock(null, WICBitmapLockWrite, &lock));
-
-                uint buffer_size;
-                WICInProcPointer data;
-                CHK_HR(lock->GetDataPointer(&buffer_size, &data));
-
-                assert(data != null);    // satisfy the analyzer...
-
-                CHK_HR(bmp_src->CopyPixels(null, (uint32)pitch, buffer_size, data));
-            }
-
-            // add in the transformer from the decoded pixels
-
-            ComPtr<IWICBitmapFlipRotator> flip_rotater;
-            CHK_HR(wic->CreateBitmapFlipRotator(&flip_rotater));
-
-            flip_rotater->Initialize(decoded_src.Get(), transform);
-
-            bmp_src.Attach(flip_rotater.Detach());
-        }
-
-        // transforms are all lined up, get final size because rotate might have swapped width, height
-
         CHK_HR(bmp_src->GetSize(&w, &h));
 
         if(w == 0 || h == 0) {
@@ -653,38 +913,70 @@ namespace imageview::image
         uint64 t_row_pitch = bytes_per_row(w);
         uint64 total_bytes = t_row_pitch * h;
 
-        if(total_bytes > UINT32_MAX) {
+        if(t_row_pitch > UINT32_MAX) {
             return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
         }
 
         CHK_HR(resize_buffer(file->pixels, total_bytes));
 
-        // if CopyPixels fails, free the buffer on exit
+        // if anything fails, free the buffer on exit
 
-        auto release_pixels = defer::deferred([&]() { file->pixels.clear(); });
+        auto release_pixels = defer::deferred([&]() {
+            file->pixels.clear();
+            file->pixels.shrink_to_fit();
+            file->img = {};
+        });
 
-        // actually get the pixels
+        // actually get the pixels, in strips because CopyPixels can't do more than 4GB at once
 
-        LOG_DEBUG(L"DECODE {}", file->filename);
+        uint const strip_rows = rows_per_strip(t_row_pitch, h);
 
-        CHK_HR(bmp_src->CopyPixels(null, (uint32)t_row_pitch, (uint32)total_bytes, file->pixels.data()));
+        LOG_DEBUG(L"DECODE {} {}x{} in strips of {} rows", file->filename, w, h, strip_rows);
+
+        for(uint y = 0; y < h; y += strip_rows) {
+            uint rows = std::min(strip_rows, h - y);
+            WICRect r{ 0, static_cast<INT>(y), static_cast<INT>(w), static_cast<INT>(rows) };
+            CHK_HR(bmp_src->CopyPixels(&r,
+                                       static_cast<uint>(t_row_pitch),
+                                       static_cast<uint>(t_row_pitch * rows),
+                                       file->pixels.data() + t_row_pitch * y));
+        }
+
+        file->img.width = w;
+        file->img.height = h;
+        file->img.row_pitch = static_cast<uint>(t_row_pitch);
+        file->img.pixels = file->pixels.data();
+
+        // 3. apply exif orientation if necessary (done here rather than with a WIC flip rotator,
+        // which is per-pixel slow without buffering and can't do more than 4GB)
+
+        if(apply_exif) {
+
+            pixel_mapping m = pixel_mapping::from_exif(w, h, file->exif_orientation);
+
+            uint64 out_pitch = bytes_per_row(m.width);
+            std::vector<byte> oriented;
+            CHK_HR(resize_buffer(oriented, out_pitch * m.height));
+
+            copy_mapped(file->img, m, 0, 0, m.width, m.height, oriented.data(), out_pitch);
+
+            file->pixels = std::move(oriented);
+            file->img.width = m.width;
+            file->img.height = m.height;
+            file->img.row_pitch = static_cast<uint>(out_pitch);
+            file->img.pixels = file->pixels.data();
+
+            // source dimensions as displayed (rotated by 90/270?)
+            if(m.width != w) {
+                std::swap(file->source_width, file->source_height);
+            }
+        }
+
+        CHK_HR(make_overview(file));
 
         // don't free the buffer now, it's full of good stuff
 
         release_pixels.cancel();
-
-        // return dimensions to caller
-
-        file->img.width = w;
-        file->img.height = h;
-        file->img.row_pitch = (uint32)t_row_pitch;
-
-        file->img.pixels = file->pixels.data();
-
-        // source dimensions as displayed (rotated by 90/270?)
-        if((transform & WICBitmapTransformRotate90) != 0) {
-            std::swap(file->source_width, file->source_height);
-        }
 
         return S_OK;
     }
@@ -698,80 +990,52 @@ namespace imageview::image
             return E_INVALIDARG;
         }
 
-        WICBitmapTransformOptions transform = convert_exif_to_wic_transform(file->exif_orientation);
         file->orientation_pending = false;
 
-        if(transform == WICBitmapTransformRotate0) {
+        if(convert_exif_to_wic_transform(file->exif_orientation) == WICBitmapTransformRotate0) {
             return S_OK;
-        }
-
-        auto wic = get_wic();
-        if(wic == null) {
-            return E_NOINTERFACE;
         }
 
         image_t const &img = file->img;
 
-        // wrap the existing pixels (CreateBitmapFromMemory copies them, so it's buffered,
-        // which avoids the per-pixel decode behaviour of the flip rotator)
-        ComPtr<IWICBitmap> src;
-        CHK_HR(wic->CreateBitmapFromMemory(img.width,
-                                           img.height,
-                                           GUID_WICPixelFormat32bppBGRA,
-                                           img.row_pitch,
-                                           static_cast<uint>(img.size()),
-                                           const_cast<BYTE *>(img.pixels),
-                                           &src));
+        pixel_mapping m = pixel_mapping::from_exif(img.width, img.height, file->exif_orientation);
 
-        ComPtr<IWICBitmapFlipRotator> flip_rotater;
-        CHK_HR(wic->CreateBitmapFlipRotator(&flip_rotater));
-        CHK_HR(flip_rotater->Initialize(src.Get(), transform));
-
-        uint w, h;
-        CHK_HR(flip_rotater->GetSize(&w, &h));
-
-        uint64 row_pitch = bytes_per_row(w);
-        uint64 total_bytes = row_pitch * h;
-        if(total_bytes > UINT32_MAX) {
-            return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
-        }
+        uint64 row_pitch = bytes_per_row(m.width);
 
         std::vector<byte> pixels;
-        CHK_HR(resize_buffer(pixels, total_bytes));
-        CHK_HR(flip_rotater->CopyPixels(
-            null, static_cast<uint>(row_pitch), static_cast<uint>(total_bytes), pixels.data()));
+        CHK_HR(resize_buffer(pixels, row_pitch * m.height));
 
-        if((transform & WICBitmapTransformRotate90) != 0) {
+        copy_mapped(img, m, 0, 0, m.width, m.height, pixels.data(), row_pitch);
+
+        if(m.width != img.width) {
             std::swap(file->source_width, file->source_height);
         }
 
         file->pixels = std::move(pixels);
         file->img.pixels = file->pixels.data();
-        file->img.width = w;
-        file->img.height = h;
+        file->img.width = m.width;
+        file->img.height = m.height;
         file->img.row_pitch = static_cast<uint>(row_pitch);
-        return S_OK;
+
+        // an overview is a downscale of the whole image, it's as quick to make a new one as transform it
+        return make_overview(file);
     }
 
     //////////////////////////////////////////////////////////////////////
-    // create a WIC memory bitmap in 32bpp BGRA
-    // if necessary, interpose a WICFormatConverter
-    // then use a WICBitmapEncoder to save the file
-    // also... insert a WICBitmapFlipRotator if necessary
+    // the encoder pulls the (flipped/rotated/cropped) pixels from a mapped_source, through a
+    // format converter if the encoder wants a different format, in strips (one WriteSource
+    // would ask for the whole image in one CopyPixels, which can't be more than 4GB)
 
-    HRESULT save(std::wstring const &filename,
-                 byte const *bytes,
-                 uint width,
-                 uint height,
-                 uint pitch,
-                 bool flip_h,
-                 bool flip_v,
-                 rotation_angle_t rotation)
+    HRESULT save(std::wstring const &filename, image_t const &src, pixel_mapping const &m)
     {
         auto wic = get_wic();
 
         if(wic == null) {
             return E_NOINTERFACE;
+        }
+
+        if(src.pixels == null || !mapping_in_bounds(m, src.width, src.height)) {
+            return E_INVALIDARG;
         }
 
         std::wstring extension;
@@ -785,24 +1049,11 @@ namespace imageview::image
 
         GUID const &container_format = f->second;
 
-        uint64 dst_size = static_cast<uint64>(pitch) * height;
-
-        if(dst_size > UINT_MAX) {
-            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
-        }
-
-        uint32 size = static_cast<uint32>(dst_size);
-
-        GUID src_format = GUID_WICPixelFormat32bppBGRA;
-
-        // CreateBitmapFromMemory copies the pixels (and doesn't modify the source)
-        CHK_HR(check_can_allocate(size));
-        ComPtr<IWICBitmap> memory_bitmap;
-        CHK_HR(wic->CreateBitmapFromMemory(
-            width, height, src_format, pitch, size, const_cast<byte *>(bytes), &memory_bitmap));
-
         ComPtr<IWICBitmapSource> bmp_src;
-        bmp_src.Attach(memory_bitmap.Detach());
+        bmp_src.Attach(new(std::nothrow) mapped_source(src, m));
+        if(bmp_src.Get() == null) {
+            return E_OUTOFMEMORY;
+        }
 
         ComPtr<IWICStream> file_stream;
         CHK_HR(wic->CreateStream(&file_stream));
@@ -817,17 +1068,13 @@ namespace imageview::image
         CHK_HR(encoder->CreateNewFrame(&frame, &property_bag));
         CHK_HR(frame->Initialize(NULL));
 
-        if(rotation == rotate_90 || rotation == rotate_270) {
-            std::swap(width, height);
-        }
-        CHK_HR(frame->SetSize(width, height));
+        CHK_HR(frame->SetSize(m.width, m.height));
 
-        WICPixelFormatGUID pixel_format = src_format;
-        WICPixelFormatGUID original_pixel_format = pixel_format;
+        WICPixelFormatGUID pixel_format = GUID_WICPixelFormat32bppBGRA;
 
         CHK_HR(frame->SetPixelFormat(&pixel_format));
 
-        if(memcmp(&pixel_format, &original_pixel_format, sizeof(GUID)) != 0) {
+        if(pixel_format != GUID_WICPixelFormat32bppBGRA) {
 
             ComPtr<IWICFormatConverter> format_converter;
 
@@ -843,39 +1090,15 @@ namespace imageview::image
             bmp_src.Attach(format_converter.Detach());
         }
 
-        if(flip_h || flip_v || rotation != rotate_0) {
-            ComPtr<IWICBitmapFlipRotator> transformer;
-            CHK_HR(wic->CreateBitmapFlipRotator(transformer.GetAddressOf()));
-            uint options;
+        // successive WriteSource calls add successive rows
 
-            switch(rotation) {
-            case rotate_0:
-                options = WICBitmapTransformRotate0;
-                break;
-            case rotate_90:
-                options = WICBitmapTransformRotate90;
-                // std::swap(flip_h, flip_v);
-                break;
-            case rotate_180:
-                options = WICBitmapTransformRotate180;
-                break;
-            case rotate_270:
-                options = WICBitmapTransformRotate270;
-                // std::swap(flip_h, flip_v);
-                break;
-            }
-            if(flip_h) {
-                options |= WICBitmapTransformFlipHorizontal;
-            }
-            if(flip_v) {
-                options |= WICBitmapTransformFlipVertical;
-            }
-            transformer->Initialize(bmp_src.Get(), static_cast<WICBitmapTransformOptions>(options));
+        uint const strip_rows = rows_per_strip(bytes_per_row(m.width), m.height);
 
-            bmp_src.Attach(transformer.Detach());
+        for(uint y = 0; y < m.height; y += strip_rows) {
+            uint rows = std::min(strip_rows, m.height - y);
+            WICRect r{ 0, static_cast<INT>(y), static_cast<INT>(m.width), static_cast<INT>(rows) };
+            CHK_HR(frame->WriteSource(bmp_src.Get(), &r));
         }
-
-        CHK_HR(frame->WriteSource(bmp_src.Get(), null));
 
         CHK_HR(frame->Commit());
         CHK_HR(encoder->Commit());
@@ -890,11 +1113,13 @@ namespace imageview::image
                            ID3D11DeviceContext *d3d_context,
                            ID3D11Texture2D **texture,
                            ID3D11ShaderResourceView **srv,
-                           image_t &image)
+                           image_file const *file)
     {
-        if(d3d_device == null || d3d_context == null || texture == null || srv == null) {
+        if(d3d_device == null || d3d_context == null || texture == null || srv == null || file == null) {
             return E_INVALIDARG;
         }
+
+        image_t const &image = file->img;
 
         // object state
         if(image.pixels == null || image.width == 0 || image.height == 0 || image.row_pitch == 0) {
@@ -914,35 +1139,44 @@ namespace imageview::image
             }
         }
 
-        // too big for the GPU? use a downscaled copy (the full resolution pixels are kept for saving)
+        // too big for the GPU? use the overview (the renderer draws full resolution tiles over
+        // it when zoomed in). decode() makes it, but if it's not there for some reason make a
+        // temporary one
 
         std::vector<byte> scaled_pixels;
         image_t scaled{};
+        image_t const *src = &image;
 
         if(image.width > max_texture_size || image.height > max_texture_size) {
 
-            SIZE s = constrain_dimensions(SIZE{ static_cast<LONG>(image.width), static_cast<LONG>(image.height) });
+            if(file->overview.pixels != null) {
 
-            LOG_INFO(L"Texture downscaled from {}x{} to {}x{}", image.width, image.height, s.cx, s.cy);
+                src = &file->overview;
 
-            scaled.width = s.cx;
-            scaled.height = s.cy;
-            CHK_HR(downscale_pixels(image, scaled.width, scaled.height, scaled_pixels, scaled.row_pitch));
-            scaled.pixels = scaled_pixels.data();
+            } else {
+
+                SIZE s = constrain_dimensions(SIZE{ static_cast<LONG>(image.width), static_cast<LONG>(image.height) });
+
+                LOG_INFO(L"Texture downscaled from {}x{} to {}x{}", image.width, image.height, s.cx, s.cy);
+
+                scaled.width = s.cx;
+                scaled.height = s.cy;
+                CHK_HR(downscale_pixels(image, scaled.width, scaled.height, scaled_pixels, scaled.row_pitch));
+                scaled.pixels = scaled_pixels.data();
+                src = &scaled;
+            }
         }
-
-        image_t const &src = scaled.pixels != null ? scaled : image;
 
         // Create texture
 
-        CD3D11_TEXTURE2D_DESC desc(format, src.width, src.height);
+        CD3D11_TEXTURE2D_DESC desc(format, src->width, src->height);
 
         CD3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc(D3D11_SRV_DIMENSION_TEXTURE2D, desc.Format);
 
         D3D11_SUBRESOURCE_DATA initData;
-        initData.pSysMem = src.pixels;
-        initData.SysMemPitch = src.row_pitch;
-        initData.SysMemSlicePitch = (uint)src.size();
+        initData.pSysMem = src->pixels;
+        initData.SysMemPitch = src->row_pitch;
+        initData.SysMemSlicePitch = 0;
 
         D3D11_SUBRESOURCE_DATA *id = &initData;
 
@@ -961,7 +1195,7 @@ namespace imageview::image
         CHK_HR(d3d_device->CreateShaderResourceView(tex.Get(), &SRVDesc, &texture_view));
 
         if(autogen) {
-            d3d_context->UpdateSubresource(tex.Get(), 0, null, src.pixels, src.row_pitch, (uint)src.size());
+            d3d_context->UpdateSubresource(tex.Get(), 0, null, src->pixels, src->row_pitch, 0);
             d3d_context->GenerateMips(texture_view.Get());
         }
 
