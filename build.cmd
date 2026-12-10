@@ -5,10 +5,12 @@ rem Works from any shell: sets up the VS environment itself if needed.
 rem
 rem   build                 Debug build
 rem   build release         Release build
-rem   build all             Debug and Release
+rem   build dist            Release without the test automation, for distribution
+rem   build all             Debug, Release and Dist
 rem   build debug clean     clean rebuild
 rem
-rem Output: build\x64-Debug\imageview.exe, build\x64-Release\imageview.exe
+rem Output: build\x64-Debug\imageview.exe, build\x64-Release\imageview.exe,
+rem         build\x64-Dist\imageview.exe
 rem ----------------------------------------------------------------------
 setlocal enabledelayedexpansion
 
@@ -17,7 +19,8 @@ set CLEAN=
 for %%A in (%*) do (
     if /i "%%A"=="debug" set CONFIGS=Debug
     if /i "%%A"=="release" set CONFIGS=Release
-    if /i "%%A"=="all" set CONFIGS=Debug Release
+    if /i "%%A"=="dist" set CONFIGS=Dist
+    if /i "%%A"=="all" set CONFIGS=Debug Release Dist
     if /i "%%A"=="clean" set CLEAN=--clean-first
 )
 

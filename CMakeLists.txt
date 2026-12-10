@@ -154,6 +154,11 @@ target_include_directories(imageview PRIVATE
 
 target_precompile_headers(imageview PRIVATE src/pch.h)
 
+# the .rc embeds these, CMake only tracks its #includes
+set_source_files_properties(resources/imageview.rc PROPERTIES OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/imageview.ico;${CMAKE_CURRENT_SOURCE_DIR}/resources/hand.cur;${CMAKE_CURRENT_SOURCE_DIR}/resources/NotoSans-Regular.ttf;${CMAKE_CURRENT_SOURCE_DIR}/resources/RobotoMono-Regular.ttf"
+)
+
 target_compile_definitions(imageview PRIVATE
     UNICODE
     _UNICODE

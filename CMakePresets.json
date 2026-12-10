@@ -32,6 +32,15 @@
       }
     },
     {
+      "name": "x64-Dist",
+      "displayName": "x64 Dist - Release without test automation (Ninja)",
+      "inherits": "x64-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "IMAGEVIEW_AUTOMATION": "OFF"
+      }
+    },
+    {
       "name": "vs2022",
       "displayName": "Visual Studio 17 2022 (x64)",
       "generator": "Visual Studio 17 2022",
@@ -49,6 +58,10 @@
     {
       "name": "x64-Release",
       "configurePreset": "x64-Release"
+    },
+    {
+      "name": "x64-Dist",
+      "configurePreset": "x64-Dist"
     },
     {
       "name": "vs2022-Debug",

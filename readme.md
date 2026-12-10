@@ -34,14 +34,17 @@ Requires Visual Studio 2022 with the C++ desktop workload, including the "C++ CM
 ```
 build.cmd                 Debug   -> build\x64-Debug\imageview.exe
 build.cmd release         Release -> build\x64-Release\imageview.exe
-build.cmd all clean       clean rebuild of both
+build.cmd dist            Dist    -> build\x64-Dist\imageview.exe
+build.cmd all clean       clean rebuild of all three
 ```
+
+Use the Dist build for anything you give to other people. It's the Release build with the test automation compiled out. The Debug and Release builds include it (dormant unless switched on, see below), so the tests run against them.
 
 `build.cmd` sets up the MSVC environment itself, so it works from any shell. In a VS developer prompt you can use the presets directly (`cmake --preset x64-Debug`, `cmake --build --preset x64-Debug`), or open the folder in Visual Studio (File > Open > Folder) which picks up `CMakePresets.json`.
 
 CMake options:
 
-- `IMAGEVIEW_AUTOMATION` (default `ON`) - compile in the test automation server (see below). It does nothing unless the `IMAGEVIEW_AUTOMATION` environment variable is set when the app starts. Turn it off for distribution builds if you like: `cmake --preset x64-Release -DIMAGEVIEW_AUTOMATION=OFF`
+- `IMAGEVIEW_AUTOMATION` (default `ON`) - compile in the test automation server (see below). It does nothing unless the `IMAGEVIEW_AUTOMATION` environment variable is set when the app starts. The `x64-Dist` preset (`build.cmd dist`) turns it off.
 - `IMAGEVIEW_CODE_ANALYSIS` (default `OFF`) - run MSVC `/analyze` with `imageview.ruleset`
 
 ### Test automation

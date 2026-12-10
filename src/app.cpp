@@ -421,12 +421,12 @@ namespace
     // the graphics device was lost and couldn't be recreated yet, keep trying
     bool device_retry_pending{ false };
 
+    // full path of a file the user explicitly opened, added to Recent when it's shown (see load_image)
+    std::wstring recent_pending;
+
 #if IMAGEVIEW_AUTOMATION
     // automation: make the next Present() report DXGI_ERROR_DEVICE_REMOVED
     bool simulate_device_lost{ false };
-
-    // full path of a file the user explicitly opened, added to Recent when it's shown (see load_image)
-    std::wstring recent_pending;
 
     // automation: make the next show_image fail as if create_texture had
     bool fail_next_texture{ false };
@@ -6251,11 +6251,13 @@ namespace
             hr = create_device();
         }
 
+#if IMAGEVIEW_AUTOMATION
         // automation: exercise the failure path
         if(SUCCEEDED(hr) && fail_next_texture) {
             fail_next_texture = false;
             hr = E_OUTOFMEMORY;
         }
+#endif
 
         // or hresult from create_texture
         if(SUCCEEDED(hr)) {
