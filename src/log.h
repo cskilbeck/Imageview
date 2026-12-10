@@ -54,6 +54,13 @@ namespace imageview::logger
 
     void ensure_console_exists();
 
+    // optional observer for every emitted (plain text) log line, used by the
+    // test automation server to capture recent log output. Called from any thread.
+    extern void (*log_hook)(wchar_t const *line);
+
+    void forward_to_log_hook(char const *line);
+    void forward_to_log_hook(wchar_t const *line);
+
     struct log_context
     {
         char const *context_ansi;
@@ -234,6 +241,12 @@ namespace imageview::logger
         time(&t);
         struct tm timeinfo;
         gmtime_s(&timeinfo, &t);
+
+        if(log_hook != nullptr) {
+            T plain_time_buffer[80];
+            L::format_time(plain_time_buffer, _countof(plain_time_buffer), timeinfo);
+            forward_to_log_hook(L::format_line(plain_time_buffer, level, context, msg, args...).c_str());
+        }
 
         if(log_to_stdout) {
             L::format_time_ansi(time_buffer, _countof(time_buffer), timeinfo);

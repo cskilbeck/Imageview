@@ -26,3 +26,39 @@ Minimalist Image Viewer. Yes, I know there are a million of these already, none 
 - D3D11 for drawing
 - DirectWrite for text output
 - Registry to store settings
+
+### Building
+
+Requires Visual Studio 2022 with the C++ desktop workload, including the "C++ CMake tools for Windows" component (which provides CMake and Ninja), and the Windows 10/11 SDK (for `fxc.exe`).
+
+```
+build.cmd                 Debug   -> build\x64-Debug\imageview.exe
+build.cmd release         Release -> build\x64-Release\imageview.exe
+build.cmd all clean       clean rebuild of both
+```
+
+`build.cmd` sets up the MSVC environment itself, so it works from any shell. In a VS developer prompt you can use the presets directly (`cmake --preset x64-Debug`, `cmake --build --preset x64-Debug`), or open the folder in Visual Studio (File > Open > Folder) which picks up `CMakePresets.json`.
+
+CMake options:
+
+- `IMAGEVIEW_AUTOMATION` (default `ON`) - compile in the test automation server (see below). It does nothing unless the `IMAGEVIEW_AUTOMATION` environment variable is set when the app starts. Turn it off for distribution builds if you like: `cmake --preset x64-Release -DIMAGEVIEW_AUTOMATION=OFF`
+- `IMAGEVIEW_CODE_ANALYSIS` (default `OFF`) - run MSVC `/analyze` with `imageview.ruleset`
+
+### Test automation
+
+A running instance can be driven and inspected over a named pipe with `tools/ivctl.py` (Python 3, no dependencies):
+
+```
+python tools/make_test_images.py          # generate fixtures in build\test_images
+python tools/ivctl.py launch --fresh      # start a test instance (Debug build; --release for Release)
+python tools/ivctl.py load E:\pics\a.png
+python tools/ivctl.py wait_idle
+python tools/ivctl.py state               # current file, view rect, selection, cache, folder scan...
+python tools/ivctl.py key right           # keys go through the accelerator table
+python tools/ivctl.py screenshot out.png  # renders a frame and saves the back buffer
+python tools/ivctl.py perf                # cpu time, memory, handles, threads
+python tools/ivctl.py help                # everything else
+python tools/ivctl.py kill
+```
+
+Test instances use a separate settings key (`HKCU\Software\ImageView-Automation`) and window class, so they never touch your real settings or interact with a normal ImageView window, and they don't add files to the shell's Recent Items. `ivctl batch` runs a script of commands (one per line) over a single connection. See `src/automation.h` for the protocol.

@@ -19,14 +19,28 @@ namespace
 {
     using namespace imageview;
 
-    static wchar constexpr key[] = L"Software\\ImageView";
+    //////////////////////////////////////////////////////////////////////
+    // registry key for settings (HKCU), test automation can redirect it
+
+    std::wstring const &registry_key()
+    {
+        static std::wstring const key = []() {
+#if IMAGEVIEW_AUTOMATION
+            if(automation::enabled() && !automation::settings_key_override().empty()) {
+                return automation::settings_key_override();
+            }
+#endif
+            return std::wstring(L"Software\\ImageView");
+        }();
+        return key;
+    }
 
     //////////////////////////////////////////////////////////////////////
 
     HRESULT load_registry_string(wchar_t const *name, std::wstring &result)
     {
         HKEY hk;
-        CHK_HR(RegCreateKeyExW(HKEY_CURRENT_USER, key, 0, null, 0, KEY_READ | KEY_QUERY_VALUE, null, &hk, null));
+        CHK_HR(RegCreateKeyExW(HKEY_CURRENT_USER, registry_key().c_str(), 0, null, 0, KEY_READ | KEY_QUERY_VALUE, null, &hk, null));
         DEFER(RegCloseKey(hk));
         DWORD cbsize = 0;
         if(FAILED(RegQueryValueExW(hk, name, null, null, null, &cbsize))) {
@@ -34,7 +48,7 @@ namespace
             return S_FALSE;
         }
         result.resize(cbsize / sizeof(wchar));
-        CHK_HR(RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_SZ, null, result.data(), &cbsize));
+        CHK_HR(RegGetValueW(HKEY_CURRENT_USER, registry_key().c_str(), name, RRF_RT_REG_SZ, null, result.data(), &cbsize));
         if(!result.empty() && result.back() == 0) {
             result.pop_back();
         }
@@ -46,7 +60,7 @@ namespace
     HRESULT save_registry_string(wchar_t const *name, std::wstring const &s)
     {
         HKEY hk;
-        CHK_HR(RegCreateKeyExW(HKEY_CURRENT_USER, key, 0, null, 0, KEY_WRITE, null, &hk, null));
+        CHK_HR(RegCreateKeyExW(HKEY_CURRENT_USER, registry_key().c_str(), 0, null, 0, KEY_WRITE, null, &hk, null));
         DEFER(RegCloseKey(hk));
         CHK_HR(RegSetValueExW(hk,
                               name,
@@ -295,7 +309,7 @@ namespace imageview
 
     HRESULT delete_settings_from_registry()
     {
-        CHK_HR(delete_registry_key(key));
+        CHK_HR(delete_registry_key(registry_key()));
         return S_OK;
     }
 
@@ -369,5 +383,79 @@ namespace imageview
 #include "settings_fields.h"
 
         return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // get all settings as name, string value pairs (same format as the registry)
+
+    HRESULT settings_t::get_all(std::vector<std::pair<std::wstring, std::wstring>> &values) const
+    {
+        values.clear();
+
+#include "settings_reset_decls.h"
+
+#define GET_SETTING(name, type)                \
+    {                                          \
+        std::wstring s;                        \
+        CHK_HR(to_string_##type(name, s));     \
+        values.emplace_back(L#name, s);        \
+    }
+
+#define DECL_SETTING_SECTION(name, string_id) GET_SETTING(name, section)
+
+#define DECL_SETTING_BOOL(name, string_id, value) GET_SETTING(name, bool)
+
+#define DECL_SETTING_UINT(name, string_id, value) GET_SETTING(name, uint)
+
+#define DECL_SETTING_COLOR24(name, string_id, bgr) GET_SETTING(name, color24)
+
+#define DECL_SETTING_COLOR32(name, string_id, abgr) GET_SETTING(name, color32)
+
+#define DECL_SETTING_ENUM(name, string_id, type, enum_names, value) GET_SETTING(name, enum)
+
+#define DECL_SETTING_RANGED(name, string_id, value, min, max) GET_SETTING(name, ranged)
+
+#define DECL_SETTING_BINARY(name, string_id, type, ...) GET_SETTING(name, binary)
+
+#include "settings_fields.h"
+
+#undef GET_SETTING
+
+        return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // set a setting by name from a string value (same format as the registry)
+
+    HRESULT settings_t::set_value(std::wstring const &setting_name, std::wstring const &new_value)
+    {
+#include "settings_reset_decls.h"
+
+#define SET_SETTING(name, type)                                  \
+    if(_wcsicmp(setting_name.c_str(), L#name) == 0) {            \
+        return parse_##type(new_value, name);                    \
+    }
+
+#define DECL_SETTING_SECTION(name, string_id) SET_SETTING(name, section)
+
+#define DECL_SETTING_BOOL(name, string_id, value) SET_SETTING(name, bool)
+
+#define DECL_SETTING_UINT(name, string_id, value) SET_SETTING(name, uint)
+
+#define DECL_SETTING_COLOR24(name, string_id, bgr) SET_SETTING(name, color24)
+
+#define DECL_SETTING_COLOR32(name, string_id, abgr) SET_SETTING(name, color32)
+
+#define DECL_SETTING_ENUM(name, string_id, type, enum_names, value) SET_SETTING(name, enum)
+
+#define DECL_SETTING_RANGED(name, string_id, value, min, max) SET_SETTING(name, ranged)
+
+#define DECL_SETTING_BINARY(name, string_id, type, ...) SET_SETTING(name, binary)
+
+#include "settings_fields.h"
+
+#undef SET_SETTING
+
+        return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
     }
 }

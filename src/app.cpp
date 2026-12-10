@@ -213,7 +213,9 @@ namespace
 
     //////////////////////////////////////////////////////////////////////
 
-    LPCWSTR window_class = L"ImageViewWindowClass_2DAE134A-7E46-4E75-9DFA-207695F48699";
+    // window class name, suffixed in automation mode so test instances and normal
+    // instances never find each other (see main())
+    std::wstring window_class{ L"ImageViewWindowClass_2DAE134A-7E46-4E75-9DFA-207695F48699" };
 
     // most recently scanned folder results
     std::unique_ptr<file::folder_scan_result> current_folder_scan;
@@ -3241,6 +3243,56 @@ namespace
         return S_OK;
     }
 
+#if IMAGEVIEW_AUTOMATION
+
+    //////////////////////////////////////////////////////////////////////
+    // automation: if capture_path is set, render() saves the back buffer
+    // (after drawing, before Present) to it as a PNG
+
+    std::wstring capture_path;
+    HRESULT capture_hr{ S_OK };
+
+    HRESULT capture_back_buffer(std::wstring const &path)
+    {
+        ComPtr<ID3D11Texture2D> back_buffer;
+        CHK_HR(swap_chain->GetBuffer(0, IID_PPV_ARGS(back_buffer.GetAddressOf())));
+
+        D3D11_TEXTURE2D_DESC desc;
+        back_buffer->GetDesc(&desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        desc.MiscFlags = 0;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.SampleDesc.Count = 1;
+        desc.SampleDesc.Quality = 0;
+
+        ComPtr<ID3D11Texture2D> staging;
+        CHK_HR(d3d_device->CreateTexture2D(&desc, null, staging.GetAddressOf()));
+
+        d3d_context->CopyResource(staging.Get(), back_buffer.Get());
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        CHK_HR(d3d_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+
+        uint pitch = desc.Width * 4;
+        std::vector<byte> pixels(static_cast<size_t>(pitch) * desc.Height);
+        for(uint y = 0; y < desc.Height; ++y) {
+            byte const *src = reinterpret_cast<byte const *>(mapped.pData) + static_cast<size_t>(mapped.RowPitch) * y;
+            byte *dst = pixels.data() + static_cast<size_t>(pitch) * y;
+            memcpy(dst, src, pitch);
+            for(uint x = 0; x < desc.Width; ++x) {
+                dst[x * 4 + 3] = 0xff;    // back buffer alpha is meaningless, make it opaque
+            }
+        }
+        d3d_context->Unmap(staging.Get(), 0);
+
+        return image::save(path, pixels.data(), desc.Width, desc.Height, pitch, false, false, rotate_0);
+    }
+
+#endif
+
     //////////////////////////////////////////////////////////////////////
     // render a frame
 
@@ -3472,6 +3524,12 @@ namespace
 
         draw_text_overlays();
 
+#if IMAGEVIEW_AUTOMATION
+        if(!capture_path.empty()) {
+            capture_hr = capture_back_buffer(capture_path);
+        }
+#endif
+
         HRESULT hr = swap_chain->Present(1, 0);
 
         if(hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
@@ -3551,6 +3609,25 @@ namespace
 
         frame_count += 1;
 
+        return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // save the current image (with current flip/rotate applied)
+
+    HRESULT save_current_image(std::wstring const &filename)
+    {
+        if(current_file == null) {
+            return E_NOT_VALID_STATE;
+        }
+        image::image_t const &img = current_file->img;
+        CHK_HR(image::save(
+            filename, img.pixels, img.width, img.height, img.row_pitch, flip_horiz, flip_vert, rotation));
+
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        recent_files::add(filename, now);
+        set_message(std::format(L"{} {}", localize(IDS_SAVED_FILE), filename), 5);
         return S_OK;
     }
 
@@ -3695,26 +3772,13 @@ namespace
                 std::wstring chosen_filename;
                 if(SUCCEEDED(dialog::save_file(window, filename, chosen_filename))) {
 
-                    image::image_t const &img = current_file->img;
-                    HRESULT hr = image::save(chosen_filename,
-                                             img.pixels,
-                                             img.width,
-                                             img.height,
-                                             img.row_pitch,
-                                             flip_horiz,
-                                             flip_vert,
-                                             rotation);
+                    HRESULT hr = save_current_image(chosen_filename);
                     if(FAILED(hr)) {
                         std::wstring msg = std::format(L"{}\r\n\r\n{}\r\n\r\n{}",
                                                        localize(IDS_CANT_SAVE_FILE),
                                                        chosen_filename,
                                                        windows_error_message(hr));
                         message_box(window, msg, MB_ICONEXCLAMATION);
-                    } else {
-                        FILETIME now;
-                        GetSystemTimeAsFileTime(&now);
-                        recent_files::add(chosen_filename, now);
-                        set_message(std::format(L"{} {}", localize(IDS_SAVED_FILE), chosen_filename), 5);
                     }
                 }
             }
@@ -4344,6 +4408,711 @@ namespace
         }
     }
 
+#if IMAGEVIEW_AUTOMATION
+
+    //////////////////////////////////////////////////////////////////////
+    // test automation - requests which must run on the UI thread
+    // see automation.h, tools/ivctl.py
+
+    namespace automation_ui
+    {
+        using automation::error_response;
+        using automation::json_array;
+        using automation::json_object;
+        using automation::json_string;
+        using automation::ok_response;
+
+        //////////////////////////////////////////////////////////////////////
+
+        struct named_command_t
+        {
+            wchar_t const *name;
+            uint id;
+        };
+
+        named_command_t const named_commands[] = {
+            { L"next", ID_FILE_NEXT },
+            { L"prev", ID_FILE_PREV },
+            { L"open", ID_FILE_OPEN },
+            { L"save", ID_FILE_SAVE },
+            { L"settings", ID_FILE_SETTINGS },
+            { L"settings_explorer", ID_FILE_SETTINGS_EXPLORER },
+            { L"exit", ID_EXIT },
+            { L"copy", ID_COPY },
+            { L"copy_rgb", ID_COPY_RGB },
+            { L"paste", ID_PASTE },
+            { L"select_all", ID_SELECT_ALL },
+            { L"select_none", ID_SELECT_NONE },
+            { L"crop", ID_SELECT_CROP },
+            { L"alpha", ID_VIEW_ALPHA },
+            { L"fixed_grid", ID_VIEW_FIXEDGRID },
+            { L"grid_size", ID_VIEW_GRIDSIZE },
+            { L"fullscreen", ID_VIEW_FULLSCREEN },
+            { L"background_color", ID_VIEW_SETBACKGROUNDCOLOR },
+            { L"border_color", ID_VIEW_SETBORDERCOLOR },
+            { L"rotate_cw", ID_ROTATE_CLOCKWISE },
+            { L"rotate_ccw", ID_ROTATE_COUNTER_CLOCKWISE },
+            { L"flip_h", ID_FLIP_HORIZONTAL },
+            { L"flip_v", ID_FLIP_VERTICAL },
+            { L"reset_transform", ID_RESET_TRANSFORM },
+            { L"zoom_1", ID_ZOOM_1 },
+            { L"zoom_fit", ID_ZOOM_FIT },
+            { L"zoom_shrink", ID_ZOOM_SHRINKTOFIT },
+            { L"zoom_reset", ID_ZOOM_RESET },
+            { L"zoom_center", ID_ZOOM_CENTER },
+            { L"zoom_selection", ID_ZOOM_SELECTION },
+        };
+
+        //////////////////////////////////////////////////////////////////////
+
+        bool parse_int(std::wstring const &s, int &v)
+        {
+            wchar_t *end = null;
+            long n = wcstol(s.c_str(), &end, 0);
+            if(s.empty() || end == s.c_str() || *end != 0) {
+                return false;
+            }
+            v = static_cast<int>(n);
+            return true;
+        }
+
+        bool parse_float(std::wstring const &s, float &v)
+        {
+            wchar_t *end = null;
+            double n = wcstod(s.c_str(), &end);
+            if(s.empty() || end == s.c_str() || *end != 0) {
+                return false;
+            }
+            v = static_cast<float>(n);
+            return true;
+        }
+
+        //////////////////////////////////////////////////////////////////////
+
+        bool lookup_command(std::wstring const &s, uint &id)
+        {
+            int n;
+            if(parse_int(s, n)) {
+                id = static_cast<uint>(n);
+                return true;
+            }
+            for(auto const &c : named_commands) {
+                if(_wcsicmp(c.name, s.c_str()) == 0) {
+                    id = c.id;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        //////////////////////////////////////////////////////////////////////
+
+        bool lookup_key(std::wstring const &s, UINT &vk)
+        {
+            static const struct
+            {
+                wchar_t const *name;
+                UINT vk;
+            } keys[] = {
+                { L"left", VK_LEFT },     { L"right", VK_RIGHT },   { L"up", VK_UP },
+                { L"down", VK_DOWN },     { L"escape", VK_ESCAPE }, { L"esc", VK_ESCAPE },
+                { L"space", VK_SPACE },   { L"enter", VK_RETURN },  { L"return", VK_RETURN },
+                { L"tab", VK_TAB },       { L"pageup", VK_PRIOR },  { L"pagedown", VK_NEXT },
+                { L"home", VK_HOME },     { L"end", VK_END },       { L"delete", VK_DELETE },
+                { L"insert", VK_INSERT }, { L"shift", VK_SHIFT },   { L"ctrl", VK_CONTROL },
+                { L"control", VK_CONTROL }, { L"alt", VK_MENU },    { L"backspace", VK_BACK },
+            };
+            for(auto const &k : keys) {
+                if(_wcsicmp(k.name, s.c_str()) == 0) {
+                    vk = k.vk;
+                    return true;
+                }
+            }
+            if(s.size() == 1 && iswalnum(s[0])) {
+                vk = static_cast<UINT>(towupper(s[0]));
+                return true;
+            }
+            if(s.size() >= 2 && (s[0] == L'f' || s[0] == L'F')) {
+                int n;
+                if(parse_int(s.substr(1), n) && n >= 1 && n <= 24) {
+                    vk = static_cast<UINT>(VK_F1 + n - 1);
+                    return true;
+                }
+            }
+            if(s.starts_with(L"vk:")) {
+                int n;
+                if(parse_int(s.substr(3), n)) {
+                    vk = static_cast<UINT>(n);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        //////////////////////////////////////////////////////////////////////
+
+        bool lookup_button(std::wstring const &s, mouse_button_t &b)
+        {
+            if(_wcsicmp(s.c_str(), L"left") == 0) {
+                b = btn_left;
+            } else if(_wcsicmp(s.c_str(), L"middle") == 0) {
+                b = btn_middle;
+            } else if(_wcsicmp(s.c_str(), L"right") == 0) {
+                b = btn_right;
+            } else {
+                return false;
+            }
+            return true;
+        }
+
+        //////////////////////////////////////////////////////////////////////
+
+        std::string rect_json(rect_f const &r)
+        {
+            return json_object{}.add("x", r.x).add("y", r.y).add("w", r.w).add("h", r.h).str();
+        }
+
+        std::string vec2_json(vec2 const &v)
+        {
+            return json_object{}.add("x", v.x).add("y", v.y).str();
+        }
+
+        std::string image_file_json(image::image_file const *f)
+        {
+            if(f == null) {
+                return "null";
+            }
+            return json_object{}
+                .add("filename", f->filename)
+                .add("is_clipboard", f->is_clipboard)
+                .add("is_cache_load", f->is_cache_load)
+                .add("index", f->index)
+                .add("view_count", f->view_count)
+                .add("hresult", std::format("0x{:08X}", static_cast<uint32>(f->hresult)))
+                .add("decoded", f->is_decoded())
+                .add("width", f->img.width)
+                .add("height", f->img.height)
+                .add("file_bytes", static_cast<uint64>(f->bytes.size()))
+                .add("total_size", static_cast<uint64>(f->total_size()))
+                .str();
+        }
+
+        //////////////////////////////////////////////////////////////////////
+
+        bool folder_scan_pending()
+        {
+            return !current_folder.empty() && current_folder_scan == null;
+        }
+
+        bool rect_settled()
+        {
+            auto close = [](float a, float b) { return fabsf(a - b) < 0.5f; };
+            return close(current_rect.x, target_rect.x) && close(current_rect.y, target_rect.y) &&
+                   close(current_rect.w, target_rect.w) && close(current_rect.h, target_rect.h);
+        }
+
+        std::string idle_json()
+        {
+            bool idle = loading_files.empty() && !folder_scan_pending() && rect_settled() && !copy_flashing &&
+                        IsWindowVisible(window);
+            return ok_response(json_object{}
+                                   .add("idle", idle)
+                                   .add("loading", static_cast<uint64>(loading_files.size()))
+                                   .add("scan_pending", folder_scan_pending())
+                                   .add("rect_settled", rect_settled())
+                                   .add("copy_flashing", copy_flashing)
+                                   .add("visible", IsWindowVisible(window) != FALSE));
+        }
+
+        //////////////////////////////////////////////////////////////////////
+
+        std::string state_json()
+        {
+            RECT wr{};
+            GetWindowRect(window, &wr);
+            std::wstring title;
+            (void)get_window_text(window, title);
+
+            CURSORINFO ci{};
+            ci.cbSize = sizeof(ci);
+            GetCursorInfo(&ci);
+
+            json_object win;
+            win.add("hwnd", std::format("0x{:X}", reinterpret_cast<uintptr_t>(window)))
+                .add("title", title)
+                .add("visible", IsWindowVisible(window) != FALSE)
+                .add("minimized", IsIconic(window) != FALSE)
+                .add("maximized", IsZoomed(window) != FALSE)
+                .add("foreground", GetForegroundWindow() == window)
+                .add("fullscreen", settings.fullscreen)
+                .add("client_width", window_width)
+                .add("client_height", window_height)
+                .add_raw("window_rect",
+                         json_object{}
+                             .add("left", wr.left)
+                             .add("top", wr.top)
+                             .add("right", wr.right)
+                             .add("bottom", wr.bottom)
+                             .str())
+                .add("dpi", dpi)
+                .add("frame_count", frame_count)
+                .add("in_sizemove", s_in_sizemove);
+
+            json_object view;
+            view.add("texture_width", texture_width)
+                .add("texture_height", texture_height)
+                .add("actual_texture_width", actual_texture_width)
+                .add("actual_texture_height", actual_texture_height)
+                .add("has_texture", image_texture.Get() != null)
+                .add("rotation_degrees", static_cast<int>(rotation) * 90)
+                .add("flip_h", flip_horiz)
+                .add("flip_v", flip_vert)
+                .add_raw("current_rect", rect_json(current_rect))
+                .add_raw("target_rect", rect_json(target_rect))
+                .add("zoom", texture_width > 0 ? current_rect.w / texture_width : 0.0f)
+                .add("zoom_mode", static_cast<uint32>(settings.zoom_mode))
+                .add("last_zoom_mode", static_cast<uint32>(last_zoom_mode))
+                .add("has_been_zoomed_or_dragged", has_been_zoomed_or_dragged)
+                .add("min_zoom", min_zoom)
+                .add("max_zoom", max_zoom);
+
+            json_object sel;
+            sel.add("active", select_active)
+                .add("selecting", selecting)
+                .add("drag_selection", drag_selection)
+                .add("grabbing_selection", grabbing_selection)
+                .add_raw("anchor", vec2_json(select_anchor))
+                .add_raw("current", vec2_json(select_current))
+                .add("hover", static_cast<uint32>(selection_hover));
+
+            json_object folder;
+            folder.add("current_folder", current_folder)
+                .add("scan_pending", folder_scan_pending())
+                .add("scan_path", current_folder_scan ? current_folder_scan->path : std::wstring{})
+                .add("file_count", current_folder_scan ? static_cast<uint64>(current_folder_scan->files.size()) : 0llu)
+                .add("cursor", current_file_cursor);
+
+            std::vector<std::string> loaded;
+            for(auto const &f : loaded_files) {
+                loaded.push_back(json_object{}
+                                     .add("filename", f.first)
+                                     .add("index", f.second->index)
+                                     .add("total_size", static_cast<uint64>(f.second->total_size()))
+                                     .str());
+            }
+            std::vector<std::string> loading;
+            for(auto const &f : loading_files) {
+                loading.push_back(json_object{}
+                                      .add("filename", f.first)
+                                      .add("is_cache_load", f.second->is_cache_load)
+                                      .str());
+            }
+
+            json_object cache;
+            cache.add("in_use_bytes", cache_in_use)
+                .add("size_mb", settings.cache_size_mb)
+                .add_raw("loaded", json_array(loaded))
+                .add_raw("loading", json_array(loading))
+                .add_raw("requested_file", requested_file ? json_string(requested_file->filename) : "null");
+
+            double message_age = app_timer.wall_time() - message_timestamp;
+            json_object msg;
+            msg.add("text", current_message).add("fade_time", message_fade_time).add("age_s", message_age);
+
+            json_object input;
+            input.add("mouse_grab", mouse_grab)
+                .add("capture_is_main_window", GetCapture() == window)
+                .add("crosshairs_active", crosshairs_active)
+                .add("snap_mode", static_cast<int>(snap_mode))
+                .add("popup_menu_active", popup_menu_active)
+                .add("cursor_showing", (ci.flags & CURSOR_SHOWING) != 0)
+                .add_raw("cursor_pos", json_object{}.add("x", cur_mouse_pos.x).add("y", cur_mouse_pos.y).str());
+
+            json_object d3d;
+            d3d.add("device", d3d_device.Get() != null)
+                .add("swap_chain", swap_chain.Get() != null)
+                .add("rendertarget", rendertarget_view.Get() != null);
+            if(d3d_device.Get() != null) {
+                d3d.add("device_removed_reason",
+                        std::format("0x{:08X}", static_cast<uint32>(d3d_device->GetDeviceRemovedReason())));
+            }
+
+            return ok_response(json_object{}
+                                   .add_raw("window", win.str())
+                                   .add_raw("current_file", image_file_json(current_file))
+                                   .add_raw("view", view.str())
+                                   .add_raw("selection", sel.str())
+                                   .add_raw("folder", folder.str())
+                                   .add_raw("cache", cache.str())
+                                   .add_raw("message", msg.str())
+                                   .add_raw("input", input.str())
+                                   .add("copy_flashing", copy_flashing)
+                                   .add_raw("d3d", d3d.str())
+                                   .add("files_loaded", files_loaded));
+        }
+
+        //////////////////////////////////////////////////////////////////////
+
+        LPARAM client_lparam(int x, int y)
+        {
+            return MAKELPARAM(static_cast<WORD>(static_cast<short>(x)), static_cast<WORD>(static_cast<short>(y)));
+        }
+
+        WPARAM mouse_key_state()
+        {
+            WPARAM w = 0;
+            if(get_mouse_buttons(btn_left)) {
+                w |= MK_LBUTTON;
+            }
+            if(get_mouse_buttons(btn_middle)) {
+                w |= MK_MBUTTON;
+            }
+            if(get_mouse_buttons(btn_right)) {
+                w |= MK_RBUTTON;
+            }
+            return w;
+        }
+
+        void send_mouse(UINT msg, int x, int y)
+        {
+            SendMessageW(window, msg, mouse_key_state(), client_lparam(x, y));
+        }
+
+        UINT button_down_msg(mouse_button_t b)
+        {
+            return b == btn_left ? WM_LBUTTONDOWN : (b == btn_middle ? WM_MBUTTONDOWN : WM_RBUTTONDOWN);
+        }
+
+        UINT button_up_msg(mouse_button_t b)
+        {
+            return b == btn_left ? WM_LBUTTONUP : (b == btn_middle ? WM_MBUTTONUP : WM_RBUTTONUP);
+        }
+
+        //////////////////////////////////////////////////////////////////////
+        // press a key: if it matches an accelerator, send that WM_COMMAND (like
+        // TranslateAccelerator would), else send WM_KEYDOWN/WM_KEYUP
+
+        std::string press_key(std::vector<std::wstring> const &args, bool down, bool up)
+        {
+            if(args.size() < 2) {
+                return error_response("usage: key <key> [ctrl] [shift] [alt]");
+            }
+            UINT vk;
+            if(!lookup_key(args[1], vk)) {
+                return error_response("unknown key");
+            }
+            BYTE mods = 0;
+            for(size_t i = 2; i < args.size(); ++i) {
+                if(_wcsicmp(args[i].c_str(), L"ctrl") == 0 || _wcsicmp(args[i].c_str(), L"control") == 0) {
+                    mods = static_cast<BYTE>(mods | FCONTROL);
+                } else if(_wcsicmp(args[i].c_str(), L"shift") == 0) {
+                    mods = static_cast<BYTE>(mods | FSHIFT);
+                } else if(_wcsicmp(args[i].c_str(), L"alt") == 0) {
+                    mods = static_cast<BYTE>(mods | FALT);
+                } else {
+                    return error_response("unknown modifier");
+                }
+            }
+            if(down) {
+                for(auto const &a : hotkeys::accelerator_table) {
+                    BYTE a_mods = static_cast<BYTE>(a.fVirt & (FCONTROL | FSHIFT | FALT));
+                    if((a.fVirt & FVIRTKEY) != 0 && a.key == vk && a_mods == mods) {
+                        SendMessageW(window, WM_COMMAND, MAKEWPARAM(a.cmd, 1), 0);
+                        return ok_response(json_object{}.add("accelerator", static_cast<uint32>(a.cmd)));
+                    }
+                }
+            }
+            UINT scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+            if(down) {
+                SendMessageW(window, (mods & FALT) ? WM_SYSKEYDOWN : WM_KEYDOWN, vk, 1 | (scan << 16));
+            }
+            if(up) {
+                SendMessageW(window, (mods & FALT) ? WM_SYSKEYUP : WM_KEYUP, vk, 1 | (scan << 16) | 0xC0000000);
+            }
+            return ok_response(json_object{}.add("accelerator", false));
+        }
+
+        //////////////////////////////////////////////////////////////////////
+
+        std::string handle(std::vector<std::wstring> const &args)
+        {
+            std::wstring const &cmd = args[0];
+            size_t argc = args.size();
+
+            auto need = [&](size_t n, char const *usage) -> bool {
+                if(argc < n + 1) {
+                    return false;
+                }
+                (void)usage;
+                return true;
+            };
+
+            if(cmd == L"state") {
+                return state_json();
+            }
+
+            if(cmd == L"idle") {
+                return idle_json();
+            }
+
+            if(cmd == L"load") {
+                if(!need(1, "")) {
+                    return error_response("usage: load <path>");
+                }
+                HRESULT hr = load_image_file(args[1]);
+                if(FAILED(hr)) {
+                    return error_response(hr, "load");
+                }
+                return ok_response();
+            }
+
+            if(cmd == L"paste") {
+                HRESULT hr = on_paste();
+                if(FAILED(hr)) {
+                    return error_response(hr, "paste");
+                }
+                return ok_response();
+            }
+
+            if(cmd == L"save") {
+                if(!need(1, "")) {
+                    return error_response("usage: save <path>");
+                }
+                HRESULT hr = save_current_image(args[1]);
+                if(FAILED(hr)) {
+                    return error_response(hr, "save");
+                }
+                return ok_response();
+            }
+
+            if(cmd == L"commands") {
+                std::vector<std::string> items;
+                for(auto const &c : named_commands) {
+                    items.push_back(json_object{}.add("name", c.name).add("id", c.id).str());
+                }
+                return ok_response(json_object{}.add_raw("commands", json_array(items)));
+            }
+
+            if(cmd == L"command" || cmd == L"post") {
+                uint id;
+                if(!need(1, "") || !lookup_command(args[1], id)) {
+                    return error_response("usage: command|post <name|id> (see 'commands')");
+                }
+                if(cmd == L"command") {
+                    SendMessageW(window, WM_COMMAND, MAKEWPARAM(id, 0), 0);
+                } else {
+                    PostMessageW(window, WM_COMMAND, MAKEWPARAM(id, 0), 0);
+                }
+                return ok_response(json_object{}.add("id", id));
+            }
+
+            if(cmd == L"key") {
+                return press_key(args, true, true);
+            }
+            if(cmd == L"key_down") {
+                return press_key(args, true, false);
+            }
+            if(cmd == L"key_up") {
+                return press_key(args, false, true);
+            }
+
+            if(cmd == L"mouse_move" || cmd == L"mouse_down" || cmd == L"mouse_up" || cmd == L"click") {
+                int x, y;
+                if(!need(2, "") || !parse_int(args[1], x) || !parse_int(args[2], y)) {
+                    return error_response("usage: <mouse_cmd> <x> <y> [left|middle|right]");
+                }
+                mouse_button_t b = btn_left;
+                if(argc > 3 && !lookup_button(args[3], b)) {
+                    return error_response("bad button");
+                }
+                if(cmd == L"mouse_move") {
+                    send_mouse(WM_MOUSEMOVE, x, y);
+                } else if(cmd == L"mouse_down") {
+                    send_mouse(button_down_msg(b), x, y);
+                } else if(cmd == L"mouse_up") {
+                    send_mouse(button_up_msg(b), x, y);
+                } else {
+                    send_mouse(WM_MOUSEMOVE, x, y);
+                    send_mouse(button_down_msg(b), x, y);
+                    send_mouse(button_up_msg(b), x, y);
+                }
+                return ok_response();
+            }
+
+            if(cmd == L"drag") {
+                int x0, y0, x1, y1;
+                if(!need(4, "") || !parse_int(args[1], x0) || !parse_int(args[2], y0) || !parse_int(args[3], x1) ||
+                   !parse_int(args[4], y1)) {
+                    return error_response("usage: drag <x0> <y0> <x1> <y1> [button] [steps]");
+                }
+                mouse_button_t b = btn_left;
+                if(argc > 5 && !lookup_button(args[5], b)) {
+                    return error_response("bad button");
+                }
+                int steps = 10;
+                if(argc > 6 && (!parse_int(args[6], steps) || steps < 1)) {
+                    return error_response("bad steps");
+                }
+                send_mouse(WM_MOUSEMOVE, x0, y0);
+                send_mouse(button_down_msg(b), x0, y0);
+                for(int i = 1; i <= steps; ++i) {
+                    int x = x0 + (x1 - x0) * i / steps;
+                    int y = y0 + (y1 - y0) * i / steps;
+                    send_mouse(WM_MOUSEMOVE, x, y);
+                }
+                send_mouse(button_up_msg(b), x1, y1);
+                return ok_response();
+            }
+
+            if(cmd == L"wheel") {
+                int x, y, delta;
+                if(!need(3, "") || !parse_int(args[1], x) || !parse_int(args[2], y) || !parse_int(args[3], delta)) {
+                    return error_response("usage: wheel <x> <y> <delta> (client coords, 120 = one notch)");
+                }
+                POINT p{ x, y };
+                ClientToScreen(window, &p);
+                SendMessageW(window,
+                             WM_MOUSEWHEEL,
+                             MAKEWPARAM(static_cast<WORD>(mouse_key_state()), static_cast<WORD>(static_cast<short>(delta))),
+                             client_lparam(p.x, p.y));
+                return ok_response();
+            }
+
+            if(cmd == L"select") {
+                float x0, y0, x1, y1;
+                if(!need(4, "") || !parse_float(args[1], x0) || !parse_float(args[2], y0) ||
+                   !parse_float(args[3], x1) || !parse_float(args[4], y1)) {
+                    return error_response("usage: select <x0> <y0> <x1> <y1> (texels, inclusive)");
+                }
+                if(image_texture.Get() == null) {
+                    return error_response("no image");
+                }
+                select_anchor = clamp_to_texture({ x0, y0 });
+                select_current = clamp_to_texture({ x1, y1 });
+                select_active = true;
+                selecting = false;
+                drag_selection = false;
+                grabbing_selection = false;
+                normalize_selection();
+                return ok_response(json_object{}
+                                       .add_raw("anchor", vec2_json(select_anchor))
+                                       .add_raw("current", vec2_json(select_current)));
+            }
+
+            if(cmd == L"window") {
+                int x, y, w, h;
+                if(!need(4, "") || !parse_int(args[1], x) || !parse_int(args[2], y) || !parse_int(args[3], w) ||
+                   !parse_int(args[4], h)) {
+                    return error_response("usage: window <x> <y> <w> <h>");
+                }
+                if(!SetWindowPos(window, null, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)) {
+                    return error_response(HRESULT_FROM_WIN32(GetLastError()), "SetWindowPos");
+                }
+                return ok_response();
+            }
+
+            if(cmd == L"show") {
+                if(!need(1, "")) {
+                    return error_response("usage: show <normal|min|max|restore|hide>");
+                }
+                static const struct
+                {
+                    wchar_t const *name;
+                    int cmd;
+                } shows[] = {
+                    { L"normal", SW_SHOWNORMAL },  { L"min", SW_MINIMIZE }, { L"max", SW_MAXIMIZE },
+                    { L"restore", SW_RESTORE },    { L"hide", SW_HIDE },    { L"show", SW_SHOW },
+                    { L"noactivate", SW_SHOWNOACTIVATE },
+                };
+                for(auto const &s : shows) {
+                    if(_wcsicmp(s.name, args[1].c_str()) == 0) {
+                        ShowWindow(window, s.cmd);
+                        return ok_response();
+                    }
+                }
+                return error_response("unknown show command");
+            }
+
+            if(cmd == L"screenshot") {
+                if(!need(1, "")) {
+                    return error_response("usage: screenshot <path.png>");
+                }
+                if(rendertarget_view.Get() == null) {
+                    return error_response("nothing to capture (no render target)");
+                }
+                capture_path = args[1];
+                capture_hr = E_PENDING;
+                HRESULT hr = render();
+                capture_path.clear();
+                if(FAILED(capture_hr)) {
+                    return error_response(capture_hr, "screenshot");
+                }
+                return ok_response(json_object{}
+                                       .add("path", args[1])
+                                       .add("width", window_width)
+                                       .add("height", window_height)
+                                       .add("render_hresult", std::format("0x{:08X}", static_cast<uint32>(hr))));
+            }
+
+            if(cmd == L"settings") {
+                std::vector<std::pair<std::wstring, std::wstring>> values;
+                HRESULT hr = settings.get_all(values);
+                if(FAILED(hr)) {
+                    return error_response(hr, "settings");
+                }
+                json_object o;
+                for(auto const &v : values) {
+                    std::string key = utf8(v.first);
+                    o.add(key.c_str(), v.second);
+                }
+                return ok_response(json_object{}.add_raw("settings", o.str()));
+            }
+
+            if(cmd == L"setting") {
+                if(!need(1, "")) {
+                    return error_response("usage: setting <name> [value]");
+                }
+                if(argc > 2) {
+                    settings_t old_settings = settings;
+                    HRESULT hr = settings.set_value(args[1], args[2]);
+                    if(FAILED(hr)) {
+                        settings = old_settings;
+                        return error_response(hr, "set setting");
+                    }
+                    on_new_settings(old_settings);
+                    settings_ui::new_settings_update();
+                }
+                std::vector<std::pair<std::wstring, std::wstring>> values;
+                (void)settings.get_all(values);
+                for(auto const &v : values) {
+                    if(_wcsicmp(v.first.c_str(), args[1].c_str()) == 0) {
+                        return ok_response(json_object{}.add("name", v.first).add("value", v.second));
+                    }
+                }
+                return error_response("unknown setting");
+            }
+
+            return error_response(std::format("unknown command '{}' (try 'help')", utf8(cmd)));
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
+    void on_automation_request(automation::request_t *req)
+    {
+        if(req == null) {
+            return;
+        }
+        if(req->args.empty()) {
+            req->response = automation::error_response("empty request");
+        } else {
+            req->response = automation_ui::handle(req->args);
+        }
+        req->release();
+    }
+
+#endif
+
     //////////////////////////////////////////////////////////////////////
 
     LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
@@ -4427,6 +5196,12 @@ namespace
             relaunch_as_admin = true;
             DestroyWindow(window);
         } break;
+
+#if IMAGEVIEW_AUTOMATION
+        case app::WM_AUTOMATION:
+            on_automation_request(reinterpret_cast<automation::request_t *>(lParam));
+            return 1;
+#endif
 
             //////////////////////////////////////////////////////////////////////
 
@@ -4582,13 +5357,16 @@ namespace
 
         main_stopwatch.report(L"GetCommandLine");
 
+        // test automation instances use their own window class (see automation.h)
+        window_class += automation::window_class_suffix();
+
         // if single window mode
 
         if(settings.reuse_window) {
 
             // and it's already running
 
-            HWND existing_window = FindWindowW(window_class, null);
+            HWND existing_window = FindWindowW(window_class.c_str(), null);
             if(existing_window != null) {
 
                 // send the existing instance the command line (which might be
@@ -4679,7 +5457,7 @@ namespace
         wcex.hInstance = app::instance;
         wcex.hIcon = icon;
         wcex.hCursor = cursor;
-        wcex.lpszClassName = window_class;
+        wcex.lpszClassName = window_class.c_str();
         wcex.hIconSm = icon;
         wcex.hbrBackground = null;
 
@@ -4696,7 +5474,7 @@ namespace
 
         HWND hwnd;
         CHK_NULL(hwnd = CreateWindowExW(window_ex_style,
-                                        window_class,
+                                        window_class.c_str(),
                                         localize(IDS_AppName).c_str(),
                                         window_style,
                                         rc.left,
@@ -4709,6 +5487,11 @@ namespace
                                         null));
 
         CHK_HR(hotkeys::load());
+
+        // test automation server (only if compiled in and IMAGEVIEW_AUTOMATION env var is set)
+        if(FAILED(automation::start(hwnd))) {
+            LOG_ERROR(L"Failed to start automation server");
+        }
 
         if(requested_file == null) {
 
@@ -4753,6 +5536,8 @@ namespace
         }
 
         // window has been destroyed, save settings and clean up
+
+        automation::stop();
 
         if(!settings_purged) {
 

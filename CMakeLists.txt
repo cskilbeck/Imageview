@@ -2,6 +2,11 @@ cmake_minimum_required(VERSION 3.21)
 
 project(imageview LANGUAGES CXX)
 
+option(IMAGEVIEW_AUTOMATION
+    "Compile in the test automation pipe server (only active when the IMAGEVIEW_AUTOMATION env var is set at runtime)"
+    ON)
+option(IMAGEVIEW_CODE_ANALYSIS "Run MSVC code analysis (/analyze) with imageview.ruleset" OFF)
+
 # Locate fxc.exe from the Windows SDK for HLSL shader compilation
 file(GLOB WINSDK_BIN_DIRS "$ENV{ProgramFiles\(x86\)}/Windows Kits/10/bin/*/x64")
 list(REVERSE WINSDK_BIN_DIRS)
@@ -49,6 +54,7 @@ compile_hlsl_shader(ps_texture ps_5_0)
 
 set(IMAGEVIEW_SOURCES
     src/app.cpp
+    src/automation.cpp
     src/d3d.cpp
     src/dialogs.cpp
     src/drag_drop.cpp
@@ -84,6 +90,7 @@ set(IMAGEVIEW_HEADERS
     shaders/hlsl.h
     src/ansi.h
     src/app.h
+    src/automation.h
     src/d3d.h
     src/defer.h
     src/dialogs.h
@@ -152,6 +159,7 @@ target_compile_definitions(imageview PRIVATE
     _WINDOWS
     $<$<CONFIG:Debug>:_DEBUG>
     $<$<NOT:$<CONFIG:Debug>>:NDEBUG>
+    IMAGEVIEW_AUTOMATION=$<BOOL:${IMAGEVIEW_AUTOMATION}>
 )
 
 if(MSVC)
@@ -172,6 +180,14 @@ if(MSVC)
         $<$<CONFIG:Debug>:/Od /RTC1>
         $<$<NOT:$<CONFIG:Debug>>:/O1 /Ob2 /Oi /Os /Oy /GT /GL>
     )
+
+    if(IMAGEVIEW_CODE_ANALYSIS)
+        target_compile_options(imageview PRIVATE
+            /analyze
+            /analyze:WX-
+            "/analyze:ruleset${CMAKE_CURRENT_SOURCE_DIR}/imageview.ruleset"
+        )
+    endif()
 
     target_link_options(imageview PRIVATE
         /SUBSYSTEM:WINDOWS

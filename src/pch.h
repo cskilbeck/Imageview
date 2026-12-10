@@ -88,6 +88,8 @@
 #include <wincodec.h>
 #include <propkey.h>
 #include <pathcch.h>
+#include <psapi.h>
+#include <tlhelp32.h>
 
 using namespace DirectX;
 using Microsoft::WRL::ComPtr;
@@ -112,6 +114,9 @@ using Microsoft::WRL::ComPtr;
 #include <unordered_map>
 #include <stack>
 #include <numbers>
+#include <atomic>
+#include <thread>
+#include <cmath>
 
 //////////////////////////////////////////////////////////////////////
 // Resource IDs
@@ -156,3 +161,4 @@ using Microsoft::WRL::ComPtr;
 #include "d3d.h"
 #include "recent_files.h"
 #include "file_types_handler.h"
+#include "automation.h"

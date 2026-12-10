@@ -1,0 +1,295 @@
+# Audit action items
+
+Actionable items from the code audit (December 2026). Each item has a stable ID,
+where to look, what's wrong, the intended fix, and how to verify it with the
+test automation hooks (`tools/ivctl.py`, see readme). Function names are given
+alongside line numbers because line numbers drift.
+
+Status: `[ ]` open, `[x]` fixed and verified, `[~]` in progress / partially done, `[-]` won't fix
+
+Verification setup used below:
+
+```
+build.cmd all
+python tools/make_test_images.py           # -> build/test_images/{basic,nav,edge,exif}
+python tools/ivctl.py launch --fresh       # add --release to test the Release build
+```
+
+`T` below means `build/test_images`.
+
+---
+
+## P1 - high impact
+
+### [ ] IV-01 Busy-spins a core when minimized; renders continuously when idle
+- **Where:** `main()` message loop (`PeekMessage` / `update()`), `render()` → `Present(1,0)`; `s_in_suspend`/`s_minimized` tracked but unused.
+- **Problem:** `update()`/`render()` run whenever the queue is empty. Minimized, `Present` returns `DXGI_STATUS_OCCLUDED` immediately, so it's a pure spin. Visible, it renders at the monitor's refresh rate forever, even with a static image.
+- **Measured:** minimized for 3 s = 4.6 s CPU. Visible idle = about 0.17 s per 3 s, and `frame_count` climbs at about 144/s.
+- **Fix:** render only when dirty or animating (lerp in progress, message fading, selection marching ants, copy flash, crosshairs). Otherwise block in `MsgWaitForMultipleObjects`/`GetMessage`. When occluded or minimized, wait for a message instead of presenting. The "marching ants" and crosshair animations need a timer-driven redraw while they're active.
+- **Verify:** `perf` CPU delta over 3 s minimized (`show min`) should be ≈ 0. When visible and idle, `state.window.frame_count` should stop increasing after `wait_idle`. Animations still work (`select`, then `screenshot` twice, and the ants move).
+
+### [ ] IV-02 Device-lost recovery returns the error, so the app quits
+- **Where:** `render()`, the tail after `Present`.
+- **Problem:** after recreating the device and resources it does `return hr;` with the original `DXGI_ERROR_DEVICE_REMOVED`, `update()` fails, and the main loop shows "fatal error" and exits. Also `create_resources()` ignores `create_device()` failure, `ResizeBuffers` errors other than removed/reset are ignored, and `EndDraw` `D2DERR_RECREATE_TARGET` is ignored.
+- **Fix:** return S_OK after a successful recovery. Release `swap_chain` before recreating. Recreate the image texture from `current_file` without bumping `view_count`/`files_loaded`. Check the other HRESULTs.
+- **Verify:** hard to trigger for real. Add an automation command `simulate_device_lost` that forces the recovery path (e.g. `ID3D11Device5`/`dxgidebug` isn't available on all systems, so simplest is a test flag that makes `render()` treat the next `Present` as `DEVICE_REMOVED`). Then `state` shows the same image and the app is still running.
+
+### [ ] IV-03 Loader/scanner threads strand messages (stuck "loading…", dead next/prev)
+- **Where:** `file_loader_function()`, `scanner_function()`.
+- **Problem:** `MsgWaitForMultipleObjects(..., QS_POSTMESSAGE)` only wakes for *new* input. Each wake handles one message, so if two are queued, the second sits there until another message arrives.
+- **Fix:** pass `MWMO_INPUTAVAILABLE` (via `MsgWaitForMultipleObjectsEx`) and drain with a `PeekMessage` loop. Better still, replace both with a proper work queue (condition variable or IOCP) plus a bounded worker pool. That also fixes IV-24.
+- **Verify:** `load T/nav/img_01.png`, `wait_idle`, `setting cache_size_mb 16` (so neighbours aren't cached), then `batch` with `key right` ×5 back to back, then `wait_idle 5000`. `state.current_file` must be `img_06.png` and `cache.loading` empty. Today this can hang on an earlier image.
+
+### [ ] IV-04 WIC frame decoder leaked on every decode
+- **Where:** `image::decode()`: `ComPtr<IWICBitmapSource> bmp_src = frame.Detach();`
+- **Problem:** constructing a `ComPtr` from a raw pointer AddRefs, and `Detach` already transferred the reference, so the frame, decoder and stream leak.
+- **Fix:** `bmp_src.Attach(frame.Detach())` or `CHK_HR(frame.As(&bmp_src))`.
+- **Verify:** `load T/nav/img_01.png`, then `key right` ×29 then `key left` ×29 several times with `setting cache_size_mb 16`. `perf.private_mb` and `handles` should plateau instead of growing.
+
+### [ ] IV-05 Background clipboard PNG thread races / adds stale data
+- **Where:** `copy_selection()` (the detached `std::thread`) and `image::copy_pixels_as_png()`.
+- **Problem:** the PNG is added later without `EmptyClipboard` or any ownership check:
+  - two quick copies can leave the older PNG next to the newer DIB;
+  - a copy made in another app during encoding gets the stale PNG added to it;
+  - a failed `OpenClipboard` silently drops the PNG and leaks the `HGLOBAL`;
+  - the thread isn't tracked at shutdown.
+- **Fix:** render all formats on the UI thread from a delayed-rendering owner window (`SetClipboardData(fmt, NULL)` plus `WM_RENDERFORMAT`), or encode first and then set all formats in one Open/Empty/Set/Close. Alternatively, record `GetClipboardSequenceNumber()` after setting the DIB and only add the PNG if it hasn't changed. Retry `OpenClipboard` briefly, free the `HGLOBAL` on failure, and track the thread.
+- **Verify:** `load T/basic/gradient_256x256.png`, `select 0 0 10 10`, `command copy`, `select 0 0 200 200`, `command copy`, wait 2 s, then `paste`. `state.current_file` must be 201×201, not 11×11. Add an automation `clipboard` command that lists formats and sizes to make this easier.
+
+### [ ] IV-06 Recent-files scan holds a mutex the UI thread needs
+- **Where:** `recent_files::init()` (lock held for the whole Recent-folder walk), `recent_files::add()` (called from `show_image` on the UI thread).
+- **Problem:** the first image shown can freeze the UI until all `.lnk` files are resolved, and `file::exists` on dead network targets can take seconds each.
+- **Fix:** build the list in a local container without the lock, then swap it in under the lock. Have `add()` never block on the scan (queue additions and merge them).
+- **Verify:** add a temporary slow-down (or a `.lnk` in `%APPDATA%\Microsoft\Windows\Recent` pointing at `\\nonexistent\share\x.png`), `launch` with a file argument, then `wait_idle`. The `log` timestamps for "Loading" vs "RECENT FILE" lines and `idle` responsiveness show whether the UI blocked. `state` should answer in < 100 ms during the scan.
+
+---
+
+## P2 - medium
+
+### [ ] IV-07 Registry LSTATUS checked with CHK_HR (errors ignored, uninitialized HKEY)
+- **Where:** `settings.cpp` `load_registry_string`, `save_registry_string` (`RegCreateKeyExW`, `RegQueryValueExW`, `RegGetValueW`, `RegSetValueExW`).
+- **Fix:** use `CHK_LSTATUS`. Treat `ERROR_FILE_NOT_FOUND` for a value as "use the default", not an error. Initialise `hk`. Also don't create the key when only reading.
+- **Verify:** `launch --fresh`, then `settings` gives defaults and no error lines in `log 0 500 "Can't load setting"`. Make the key read-only (regedit permissions) and quit; the save failure should now be logged or reported.
+
+### [ ] IV-08 EXIF "prompt" mode: message box on worker thread; prefetched images never prompted/rotated
+- **Where:** `image::decode()`, the EXIF block.
+- **Fix:** decode without the transform and record the orientation on `image_file`. Ask on the UI thread when the image is *displayed*, then apply the rotation there: either reuse the existing rotate/flip view transform, or decode/transform on demand. Support orientations 5 and 7 (transpose/transverse) too; they're currently ignored.
+- **Verify:** `setting image_rotation_option 2` (prompt). `load T/exif/orientation_1.jpg`, then `key right` through all 8 files. Each non-1 file should produce exactly one dialog (`dialogs`), owned by the main window and on the UI thread. After `dialog_click Yes`, `screenshot` shows red top-left. With option 1 (apply), all 8 screenshots show red top-left and `state.view` is 120×80. This covers 5 and 7.
+
+### [ ] IV-09 Bogus colour context: whole file passed as an ICC profile
+- **Where:** `image::decode()`, the `CreateColorContext` / `InitializeFromMemory(bytes, file_size)` lines.
+- **Fix:** delete it (it copies the whole file and does nothing). Real colour management is IV-44.
+- **Verify:** decode still works for everything in `T/basic` and `T/exif`. `perf.peak_working_set_mb` is lower when loading a large JPEG.
+
+### [ ] IV-10 Prefetch does synchronous file I/O on the UI thread; hydrates cloud placeholders
+- **Where:** `warm_cache()` → `get_image_file_size()` → `image::get_size()` (WIC opens the file); `file::scan_folder()` attribute filter.
+- **Fix:** move size estimation into the loader thread (estimate after load, or decide cacheability there). Skip `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` / `RECALL_ON_OPEN` files for prefetch (but allow them when explicitly navigated to).
+- **Verify:** `load T/nav/img_15.png`. The `log` lines for "Caching" should come from a non-UI context, and `idle` should answer immediately after `key right` even with `SLOW_THINGS_DOWN`-style delays added to `get_size`.
+
+### [ ] IV-11 Failed files retried on every navigation, with error banners for background prefetches
+- **Where:** `on_file_load_complete()` failure branch, `warm_cache()`.
+- **Fix:** remember failures (e.g. keep a failed `image_file` with its hresult in `loaded_files`, size 0) and don't re-prefetch them. Only show the banner if the failed file was the one requested.
+- **Verify:** copy `T/edge/truncated.png` into a copy of `T/nav` as `img_10b.png`, `load img_09.png`, then `key right`/`key left` a few times. `log 0 500 truncated` shows one load attempt, and `state.message.text` only shows the error while that file is current.
+
+### [ ] IV-12 Images > 16384px silently downscaled; saving writes the downscaled copy
+- **Where:** `constrain_dimensions()`, `image::decode()`, `save_current_image()`.
+- **Fix:** keep the full-resolution pixels (tile the texture, or keep a downscaled texture for display but the original pixels for save, copy and crop). At minimum, show "displaying at N%" and warn before saving a downscaled image. Guard against 0-sized results for extreme aspect ratios.
+- **Verify:** `load T/edge/huge_17000x100.png`, then `save <tmp>/h.png`. `magick identify` must report 17000×100. `T/edge/tall_100x20000.png` likewise. `state.current_file.width` should report the true size.
+
+### [ ] IV-13 Drag/drop: effect not set, leaks, wrong unlock handle, `delete this` on a static
+- **Where:** `drag_drop.h` `CDragDropHelper::DragEnter/DragOver/Drop/Release`, plus `file_dropper` global.
+- **Fix:**
+  - Set `*pdwEffect = DROPEFFECT_COPY` (or `DROPEFFECT_NONE` for unusable data) in all three callbacks; never leave MOVE in the mask.
+  - Release `_pdtobj` and clear the drop tip in `Drop`.
+  - `ReleaseStgMedium` the `GetData` result, and call `GlobalUnlock(s.hGlobal)`.
+  - Make `Release` not delete a non-heap object (static lifetime, so refcounting is a no-op).
+  - Move `OleInitialize` out of the static constructor into `main()`, with a matching `RevokeDragDrop`/`OleUninitialize`.
+- **Verify:** manual: drag a file from Explorer on the same drive. The cursor shows Copy (not Move) and the source file still exists afterwards. Add automation `drop <path>` that calls `on_drop_shell_item` with a shell item array to cover the load path.
+
+### [ ] IV-14 Mouse wheel zoom ignores small deltas (precision touchpads)
+- **Where:** `OnMouseWheel()`: `zDelta * 10 / WHEEL_DELTA`.
+- **Fix:** do the zoom maths in float, or accumulate the remainder.
+- **Verify:** `load T/basic/red_64x48.png`, `wheel 640 360 8` ×15, `wait_idle`. `state.view.zoom` must be > 1 (today it stays at 1).
+
+### [ ] IV-15 CF_DIB paste builds a wrong BMP header for V4/V5 headers and palettised DIBs
+- **Where:** `on_paste()` CF_DIB branch.
+- **Fix:** compute `bfOffBits = sizeof(BITMAPFILEHEADER) + biSize + color table (biClrUsed, or 1<<biBitCount for ≤8bpp) + (BI_BITFIELDS && biSize == 40 ? 12 : 0)`. Check the buffer is at least `sizeof(BITMAPINFOHEADER)` before reading it. Consider preferring CF_DIBV5.
+- **Verify:** needs an automation `set_clipboard_dib <bmp file> [v5]` helper (or a small Python ctypes script) to put 8bpp, 24bpp and V5 DIBs on the clipboard, then `paste` and `screenshot`/`state` for each.
+
+### [ ] IV-16 Settings dialog has no keyboard navigation
+- **Where:** `settings_ui::handle_dialog_message()`, main message loop.
+- **Fix:** call `IsDialogMessageW(settings_dlg, &msg)` in the loop (keep the Esc handling).
+- **Verify:** `post settings`, then with the dialog focused press Tab and check focus moves (manual, or add an automation `focus` query returning the class and ID of `GetFocus()` for the dialog's thread).
+
+### [ ] IV-17 Cursor can stay hidden; capture state not reset on deactivate
+- **Where:** `on_mouse_button_down/up` (`ShowCursor` pairing), `OnActivateApp`, no `WM_CAPTURECHANGED` handler.
+- **Fix:** track "cursor hidden by us" in a bool and show/hide only on transitions. Handle `WM_CAPTURECHANGED` (and deactivation) by clearing `mouse_grab`, restoring the cursor and calling `ReleaseCapture`.
+- **Verify:** `mouse_down 640 360 middle`, then `cancel_mode` (simulates losing capture). `state.input.cursor_showing` must be true and `mouse_grab` 0. Also `post settings` while the button is held.
+
+### [ ] IV-18 Cancelled file read returns with overlapped I/O still pending
+- **Where:** `file::load()`, the `CancelIo` branches.
+- **Fix:** after `CancelIo`, `GetOverlappedResult(file_handle, &overlapped, &n, TRUE)` before returning.
+- **Verify:** code review, plus `kill` during a load of `T/edge/huge_17000x100.png` with `SLOW_THINGS_DOWN 1` shouldn't crash (Debug, App Verifier if available).
+
+### [ ] IV-19 Single-instance check is racy
+- **Where:** `main()`, the `reuse_window` / `FindWindowW` block.
+- **Fix:** named mutex (`CreateMutexW` + `ERROR_ALREADY_EXISTS`) as the primary check. If another instance holds it, wait briefly for its window to appear, then forward the command line.
+- **Verify:** start 5 instances at once with the same `IMAGEVIEW_AUTOMATION=multi` env and different files, e.g. a PowerShell loop of `Start-Process` (test instances only find each other). Exactly one `imageview.exe` process remains and its `state.current_file` is one of the files.
+
+### [ ] IV-20 App silently exits if `GetPhysicallyInstalledSystemMemory` fails
+- **Where:** `main()`.
+- **Fix:** don't `CHK_BOOL` it; fall back to `GlobalMemoryStatusEx` and log.
+- **Verify:** code review (fails on some VMs / bad SMBIOS).
+
+### [ ] IV-21 Out-of-memory = abort (exceptions disabled), unbounded allocations
+- **Where:** `file::load()` (up to 4 GB), `image::decode()` (1 GB pixels + 1 GB IWICBitmap for EXIF), `image::save()` (full copy), prefetch concurrency.
+- **Fix:** check sizes against available memory before allocating, and use non-throwing allocation (`new (std::nothrow)`, or `VirtualAlloc` for big buffers) so failures become HRESULTs. Avoid the extra copy in `save()`. Bound concurrent decodes.
+- **Verify:** `load` a ~2 GB file, or a 16384×16384 PNG with `setting cache_size_mb 16`. The app shows an error banner instead of disappearing (`ivctl ping` still answers).
+
+### [ ] IV-22 Data races: `localize()` cache and `settings` read from worker threads
+- **Where:** `localize()` static `unordered_map`; `image::decode()` reads `settings.image_rotation_option`.
+- **Fix:** pre-load the string table at startup (or guard with a mutex/SRW lock). Pass the needed settings into the decode request by value.
+- **Verify:** code review. Run the IV-03 navigation stress with a Debug build under App Verifier / ThreadSanitizer-equivalent if available.
+
+### [ ] IV-23 Error macros turn some failures into S_OK; CRT errors reported via GetLastError
+- **Where:** `util.h` `_DO_BOOL` (returns `log_win32_error(..., 0)` = `S_OK` when `GetLastError()==0`), `file.cpp` `get_path_parts` (`_wsplitpath_s` errno → `GetLastError`), `get_window_text` on empty text.
+- **Fix:** `_DO_BOOL` should return `E_FAIL` (or `HRESULT_FROM_WIN32(ERROR_GEN_FAILURE)`) when the last error is 0. `get_path_parts` should map errno with `HRESULT_FROM_WIN32(ERROR_BAD_PATHNAME)`. `get_window_text` should treat length 0 as an empty string, not an error.
+- **Verify:** `load` a path longer than 260 chars (create it with `\\?\` in Python) and check for a clear error. `state` on a window with an empty title.
+
+### [ ] IV-24 One OS thread per prefetch; 113 threads observed
+- **Where:** `start_file_loader()` → `thread_pool.create_thread()` for every load.
+- **Observed:** `perf.threads` = 113 after viewing 5 small images. Some will be driver/D3D/WIC threads; needs investigating.
+- **Fix:** bounded worker pool (e.g. `min(4, cores)`) with a priority queue (requested file first, then nearest neighbours). Cancel stale prefetches when the folder changes.
+- **Verify:** `perf.threads` before and after navigating `T/nav` end to end. It should stay roughly constant and much lower.
+
+---
+
+## P3 - low / correctness nits
+
+### [ ] IV-25 `CHK_NULL` pops a modal message box from anywhere
+- **Where:** `util.h` `_DO_NULL` → `display_error()`.
+- **Fix:** make `CHK_NULL` behave like the other macros (log and return `HRESULT_FROM_WIN32(GetLastError())`). Report errors to the user only at the UI layer.
+- **Verify:** `dialogs` stays empty in the failure-path tests above.
+
+### [ ] IV-26 `USE_DIRECTOMPOSITION` typo
+- **Where:** `pch.h` defines `USE_DIRECTOMPOSITION` but the code tests `USE_DIRECTCOMPOSITION`.
+- **Fix:** fix the spelling, and also fix `toggle_fullscreen()` resetting `GWL_EXSTYLE` to 0 (it would drop `WS_EX_NOREDIRECTIONBITMAP`). Make it a CMake option if it's wanted.
+- **Verify:** build with it set to 1 and run `screenshot`.
+
+### [ ] IV-27 Font family names crossed
+- **Where:** `create_text_formats()`: banner uses `label_font_family_name`, label uses `banner_font_family_name`.
+- **Fix:** decide which is intended (monospace for coordinates looks deliberate) and rename the variables to match.
+
+### [ ] IV-28 `copy_selection_to_texture` creates a USAGE_DEFAULT texture with CPU read access
+- **Where:** `copy_selection_to_texture()`, first `CreateTexture2D`.
+- **Fix:** `CPUAccessFlags = 0` (it's copied to a staging texture anyway).
+- **Verify:** Debug build with the D3D debug layer: `select 0 0 10 10`, `command copy`, `command crop`. `log 0 50 D3D11` is clean and both commands succeed.
+
+### [ ] IV-29 `HGLOBAL` leaks on clipboard error paths
+- **Where:** `copy_selection()`, `copy_pixels_as_png()`, `copy_string_to_clipboard()`.
+- **Fix:** `GlobalFree` on every failure path before ownership passes to `SetClipboardData`.
+
+### [ ] IV-30 `WM_NCCREATE` not passed to `DefWindowProc`
+- **Where:** `OnNCCreate()` / `WndProc`.
+- **Fix:** call `DefWindowProcW` (via `FORWARD_WM_NCCREATE`) and return its result.
+- **Verify:** `state.window.title` is correct immediately after `launch`.
+
+### [ ] IV-31 `WINDOWPLACEMENT.length` never initialised
+- **Where:** `settings_fields.h` default, `toggle_fullscreen()`, `OnDestroy()`.
+- **Fix:** set `length = sizeof(WINDOWPLACEMENT)` before each `GetWindowPlacement`. Validate loaded placement (length, rect non-empty).
+- **Verify:** `launch --fresh`, `command fullscreen`, `command fullscreen`, `kill`, `launch`. The window comes back at the same rect (`state.window.window_rect`).
+
+### [ ] IV-32 Settings from the registry not validated (out-of-range enums/ranges)
+- **Where:** `settings.cpp` `parse_enum`, `parse_ranged`, `parse_uint`.
+- **Problem:** e.g. `zoom_button=7` indexes past `mouse_click[3]`, `dash_length=0` divides by zero, and a large `grid_multiplier` is an undefined shift.
+- **Fix:** validate against the enum maps and the min/max in `settings_fields.h`; fall back to the default.
+- **Verify:** `setting zoom_button 7` and `setting dash_length 0` must fail (or clamp), and the app keeps running.
+
+### [ ] IV-33 Save: non-atomic overwrite, metadata dropped, stale cache after overwrite; transform order check
+- **Where:** `image::save()`, `save_current_image()`.
+- **Fix:**
+  - Write to a temp file in the same folder, then `ReplaceFileW`/`MoveFileExW`.
+  - Copy metadata (EXIF minus orientation, ICC, DPI) via `IWICMetadataQueryWriter` where the format allows.
+  - After saving over a cached file, evict it from `loaded_files`.
+  - Initialise `options` (C6001) and remove the commented-out swaps.
+- **Verify:**
+  - Rotate 90 + flip H was checked during setup and saves correctly. Still check rotate 270 + flip V and rotate 180 + both flips: `load T/basic/quadrants_200x100.png`, apply the transform, `save`, then compare saved quadrant colours with a `screenshot`.
+  - Save over the current file, `key right`, `key left`; the new content shows.
+
+### [ ] IV-34 `show_image` failure leaves `current_file` pointing at the new file with the old texture
+- **Where:** `show_image()`.
+- **Fix:** only set `current_file`/`rotation` after the texture is created.
+- **Verify:** add a test hook to fail `create_texture` and check that `state.current_file` is unchanged.
+
+### [ ] IV-35 Folder scan failure never reported; path buffer leaked on early return
+- **Where:** `do_folder_scan()`.
+- **Fix:** always send a result (with an hresult) to the UI. Free `folder_path` via RAII before any `CHK_HR`. Show a message on failure.
+- **Verify:** `load` a file in a folder you can read but not list (deny List Folder on a test dir). `state.folder.scan_pending` becomes false and a message is shown.
+
+### [ ] IV-36 Dead "first file failed → quit" branch in `display_image`
+- **Where:** `display_image()`; failed loads never get there (`on_file_load_complete` handles them).
+- **Fix:** decide the intended behaviour for a bad file on the command line and implement it in `on_file_load_complete`, or delete the branch.
+
+### [ ] IV-37 DPI change leftovers
+- **Where:** `OnDpiChanged()`.
+- **Fix:** re-measure `small_label_size`, and scale `target_rect` as well as `current_rect`.
+- **Verify:** move the window between monitors with different scaling (manual), or `window` it onto the other monitor, then `screenshot`.
+
+### [ ] IV-38 Logging nits
+- **Where:** `log_win32_error` (`{:08x}` on a negative HRESULT prints `-7ff8fff2`); release builds log at debug level.
+- **Fix:** cast to `uint32` for hex. Default release `log_level` to `info`, or compile out `LOG_DEBUG` in release with `LOG_LEVEL_MAX`.
+- **Verify:** `log 0 20 ERROR` shows `8007xxxx`-style codes.
+
+### [ ] IV-39 Hotkey labels for extended keys
+- **Where:** `hotkeys.cpp` `get_key_text()`: `GetKeyNameTextW((scan & 0x7f) << 16)` drops the extended bit.
+- **Fix:** set bit 24 for extended keys (Home/End/Ins/Del/arrows/PgUp/PgDn/Divide etc).
+
+### [ ] IV-40 `make_lowercase` builds `std::locale("")` on every call
+- **Where:** `util.h`; called per file in `scan_folder` via `can_load_file_extension`.
+- **Fix:** use `LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, ...)` or `CharLowerBuffW`.
+- **Verify:** time the scan of a folder with ~10k files (`log` timestamps for "Scan folder" vs "images found").
+
+### [ ] IV-41 Per-view side effects on the UI thread
+- **Where:** `show_image()`: `file::set_access_time` (opens the file again) and `recent_files::add` (`SHAddToRecentDocs` for every image arrowed through).
+- **Fix:** move both off the UI thread. Consider only adding to Recent for explicitly opened files, not every next/prev.
+
+### [ ] IV-42 Save dialog extension matching by substring
+- **Where:** `dialog::save_file()`, `wcsstr(filter_specs[i].pszSpec, ext.c_str())`.
+- **Fix:** tokenise the spec on `;` and compare `*.ext` exactly. Handle an empty extension.
+
+### [ ] IV-43 Explorer tab ignores install/remove failures
+- **Where:** `tab_explorer.cpp` `on_command_explorer`.
+- **Fix:** check the HRESULTs and show the error text in the status line.
+
+### [ ] IV-44 No colour management; mipmaps from straight alpha in gamma space
+- **Where:** `image::decode()`, `create_texture()`, `ps_texture.hlsl`.
+- **Fix:** apply the embedded ICC profile → sRGB (or display profile) via `IWICColorTransform`. Premultiply before generating mips (or generate mips manually) to avoid dark fringes on transparent images.
+- **Verify:** `load T/basic/alpha_128x64.png`, `wheel` out to ~25%, `screenshot`, and check there's no dark edge. Wide-gamut test image: manual.
+
+### [ ] IV-45 Misc dead / duplicate code
+- `image_flip_*` / `image_rotate_*` stubs (`image.cpp`)
+- `select_mode_t` (unused, value 2 duplicated)
+- `SafeSet` (wouldn't compile if used)
+- `get_x`/`get_y` (sign loss, unused)
+- `center_rect_on_default_monitor` and `append_clipboard_to_buffer` duplicated in `util.cpp` and `app.cpp`
+- `cache_mutex` (single-threaded, meaningless)
+- `ID_ZOOM_ALL`/`ID_ZOOM_ORIGINAL` entries in the menu table
+- `wcex.cbSize = sizeof(WNDCLASSEXA)`
+- unused `file_loader` indirection thread once IV-03/IV-24 are done
+
+### [ ] IV-46 Unchecked results flagged by /analyze
+- `file_types_handler.cpp` `check_registry_value`: `value_size` uninitialised before the size query (C6001; benign but initialise it).
+- `scanner_function`: `CoInitialize` result ignored (C6031).
+- **Verify:** `cmake -DIMAGEVIEW_CODE_ANALYSIS=ON` build is warning-free.
+
+---
+
+## Automation hooks to add as fixes need them
+
+These came up while writing the verify steps above:
+
+- `simulate_device_lost` (IV-02)
+- `clipboard` (list formats/sizes) and `set_clipboard_dib` (IV-05, IV-15)
+- `drop <path>` (IV-13)
+- `focus` (IV-16)
+- a fault-injection flag for `create_texture` (IV-34)

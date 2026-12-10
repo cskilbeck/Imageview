@@ -173,7 +173,10 @@ namespace imageview::recent_files
             insert_or_update_recent_file(filename, access_time);
         }
 
-        SHAddToRecentDocs(SHARD_PATHW, filename.c_str());
+        // don't pollute the shell's Recent Items with test files
+        if(!automation::enabled()) {
+            SHAddToRecentDocs(SHARD_PATHW, filename.c_str());
+        }
     }
 
     //////////////////////////////////////////////////////////////////////

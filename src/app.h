@@ -53,6 +53,7 @@ namespace imageview::app
         WM_FOLDER_SCAN_COMPLETE = WM_USER + 1,    // a folder scan completed (lparam -> folder_scan_results *)
         WM_NEW_SETTINGS = WM_USER + 2,            // here (lparam is a copy of dialog settings) are some new settings
         WM_RELAUNCH_AS_ADMIN = WM_USER + 3,       // please relaunch the application with admin privileges
+        WM_AUTOMATION = WM_USER + 4,              // test automation request (lparam -> automation::request_t *)
     };
 
     //////////////////////////////////////////////////////////////////////
