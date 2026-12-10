@@ -34,6 +34,20 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
+    // success message fades, an error stays until the next action
+
+    void show_result(HWND hwnd, HRESULT hr, uint success_string_id)
+    {
+        if(SUCCEEDED(hr)) {
+            show_message(hwnd, 2000, localize(success_string_id));
+        } else {
+            KillTimer(hwnd, 1);
+            // TODO (chs): localize
+            show_message(hwnd, 0, std::format(L"Failed: {}", windows_error_message(hr)));
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////
 
     bool is_all_users(HWND dlg)
     {
@@ -90,15 +104,15 @@ namespace
         } break;
 
         case IDC_BUTTON_EXPLORER_ADD_FILE_TYPES: {
-            install_filetype_handler(is_all_users(hwnd));
+            HRESULT hr = install_filetype_handler(is_all_users(hwnd));
             update_controls(hwnd);
-            show_message(hwnd, 2000, localize(IDS_ADDED_FILE_TYPES));
+            show_result(hwnd, hr, IDS_ADDED_FILE_TYPES);
         } break;
 
         case IDC_BUTTON_EXPLORER_REMOVE_FILE_TYPES: {
-            remove_filetype_handler(is_all_users(hwnd));
+            HRESULT hr = remove_filetype_handler(is_all_users(hwnd));
             update_controls(hwnd);
-            show_message(hwnd, 2000, localize(IDS_REMOVED_FILE_TYPES));
+            show_result(hwnd, hr, IDS_REMOVED_FILE_TYPES);
         } break;
 
         case IDC_BUTTON_EXPLORER_RESTART_AS_ADMIN: {
@@ -111,14 +125,16 @@ namespace
                           localize(IDS_REALLY_PURGE).c_str(),
                           localize(IDS_AppName).c_str(),
                           MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                remove_filetype_handler(false);
+                HRESULT hr = remove_filetype_handler(false);
                 if(app::is_elevated) {
-                    remove_filetype_handler(true);
+                    HRESULT hr2 = remove_filetype_handler(true);
+                    hr = FAILED(hr) ? hr : hr2;
                 }
-                delete_settings_from_registry();
+                HRESULT hr3 = delete_settings_from_registry();
+                hr = FAILED(hr) ? hr : hr3;
                 update_controls(hwnd);
-                show_message(hwnd, 2000, localize(IDS_PURGED_EVERYTHING));
-                settings_purged = true;
+                show_result(hwnd, hr, IDS_PURGED_EVERYTHING);
+                settings_purged = SUCCEEDED(hr3);
             }
         } break;
         }

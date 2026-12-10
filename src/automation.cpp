@@ -313,8 +313,8 @@ namespace
     std::string threads_json()
     {
         using query_fn = LONG(WINAPI *)(HANDLE, int, PVOID, ULONG, PULONG);
-        auto query = reinterpret_cast<query_fn>(
-            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        auto query = ntdll == null ? null : reinterpret_cast<query_fn>(GetProcAddress(ntdll, "NtQueryInformationThread"));
 
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if(snap == INVALID_HANDLE_VALUE) {
@@ -659,6 +659,7 @@ namespace
             "show <normal|min|max|restore|hide>    ShowWindow",
             "screenshot <path.png>                 render a frame and save the back buffer",
             "simulate_device_lost                  make the next Present fail with DEVICE_REMOVED",
+            "fail_next_texture                     make the next image shown fail as if create_texture had",
             "message_stats [reset]                 counts of messages received by the main window",
             "save_settings                         write settings to the registry now",
             "drop <path> | drop text:<string>      drag and drop onto the window (reports the drop effects)",
@@ -982,6 +983,9 @@ namespace imageview::automation
     {
         if(enabled()) {
             logger::log_hook = capture_log_line;
+
+            // tests read the log, give them everything (release builds default to info)
+            logger::set_level(logger::level::debug);
         }
     }
 

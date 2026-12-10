@@ -42,55 +42,6 @@ namespace
         }
         return result;
     }
-
-    //////////////////////////////////////////////////////////////////////
-    // append helps because then we can prepend a BITMAPFILEHEADER
-    // when we're loading the clipboard and pretend it's a file
-
-    HRESULT append_clipboard_to_buffer(std::vector<byte> &buffer, UINT format)
-    {
-        CHK_BOOL(OpenClipboard(null));
-
-        DEFER(CloseClipboard());
-
-        HANDLE c = GetClipboardData(format);
-        if(c == null) {
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-
-        void *data = GlobalLock(c);
-        if(data == null) {
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-        DEFER(GlobalUnlock(c));
-
-        size_t size = GlobalSize(c);
-        if(size == 0) {
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-
-        size_t existing = buffer.size();
-        buffer.resize(size + existing);
-        memcpy(buffer.data() + existing, data, size);
-
-        return S_OK;
-    }
-
-    //////////////////////////////////////////////////////////////////////
-
-    RECT center_rect_on_default_monitor(RECT const &r)
-    {
-        int sw = GetSystemMetrics(SM_CXSCREEN);
-        int sh = GetSystemMetrics(SM_CYSCREEN);
-        int ww = r.right - r.left;
-        int wh = r.bottom - r.top;
-        RECT rc;
-        rc.left = (sw - ww) / 2;
-        rc.top = (sh - wh) / 2;
-        rc.right = rc.left + ww;
-        rc.bottom = rc.top + wh;
-        return rc;
-    }
 }
 
 namespace imageview
@@ -389,7 +340,7 @@ namespace imageview
         // something failed but didn't set the last error: don't turn that into S_OK
         HRESULT hr = (err == 0) ? E_FAIL : HRESULT_FROM_WIN32(err);
         std::wstring err_str = windows_error_message(hr);
-        LOG_ERROR(L"ERROR {:08x} ({}) {}", hr, message, err_str);
+        LOG_ERROR(L"ERROR {:08x} ({}) {}", static_cast<uint32>(hr), message, err_str);
         return hr;
     }
 
@@ -494,24 +445,40 @@ namespace imageview
 
     HRESULT copy_string_to_clipboard(std::wstring const &string)
     {
-        SetLastError(0);
-
         size_t bytes = (string.size() + 1) * sizeof(wchar);
 
-        HANDLE handle;
-        CHK_NULL(handle = GlobalAlloc(GHND | GMEM_SHARE, bytes));
+        HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if(handle == null) {
+            return E_OUTOFMEMORY;
+        }
 
-        wchar *buffer;
-        CHK_NULL(buffer = reinterpret_cast<wchar *>(GlobalLock(handle)));
+        // owned by us until SetClipboardData succeeds
+        auto free_handle = defer::deferred([&]() { GlobalFree(handle); });
+
+        wchar *buffer = reinterpret_cast<wchar *>(GlobalLock(handle));
+        if(buffer == null) {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
         memcpy(buffer, string.c_str(), bytes);
         GlobalUnlock(handle);
 
-        CHK_BOOL(OpenClipboard(null));
+        // someone else may have it open briefly
+        bool opened = false;
+        for(int retry = 0; retry < 50 && !opened; ++retry) {
+            opened = OpenClipboard(null) != FALSE;
+            if(!opened) {
+                Sleep(retry < 10 ? 5 : 20);
+            }
+        }
+        if(!opened) {
+            return log_win32_error(L"OpenClipboard", GetLastError());
+        }
         DEFER(CloseClipboard());
 
         CHK_BOOL(EmptyClipboard());
-        CHK_BOOL(SetClipboardData(CF_UNICODETEXT, handle));
+        CHK_NULL(SetClipboardData(CF_UNICODETEXT, handle));
 
+        free_handle.cancel();
         return S_OK;
     }
 

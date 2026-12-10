@@ -75,6 +75,21 @@ namespace imageview
     //////////////////////////////////////////////////////////////////////
     // upper/lower case - these are not valid for many unicode pages!
 
+    inline std::wstring make_lowercase(std::wstring const &str)
+    {
+        if(str.empty() || str.size() > INT_MAX) {
+            return str;
+        }
+        int len = static_cast<int>(str.size());
+        std::wstring r(str.size(), L'\0');
+        // invariant locale: these are file extensions and names, not text for display
+        int got = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, str.data(), len, r.data(), len, null, null, 0);
+        if(got != len) {
+            return str;
+        }
+        return r;
+    }
+
     template <typename T> T make_lowercase(T const &str)
     {
         std::locale l("");
@@ -101,16 +116,6 @@ namespace imageview
 
     //////////////////////////////////////////////////////////////////////
     // helpers
-
-    inline int get_x(LPARAM lp)
-    {
-        return static_cast<int>(LOWORD(lp));
-    }
-
-    inline int get_y(LPARAM lp)
-    {
-        return static_cast<int>(HIWORD(lp));
-    }
 
     //////////////////////////////////////////////////////////////////////
 
@@ -267,12 +272,13 @@ namespace imageview
         }                                                   \
     } while(false)
 
-#define _DO_NULL(x, y)                            \
-    do {                                          \
-        auto hr##y = (x);                         \
-        if(hr##y == (decltype(hr##y))null) {      \
-            return imageview::display_error(L#x); \
-        }                                         \
+#define _DO_NULL(x, y)                                      \
+    do {                                                    \
+        auto hr##y = (x);                                   \
+        if(hr##y == (decltype(hr##y))null) {                \
+            DWORD gle##y = GetLastError();                  \
+            return imageview::log_win32_error(L#x, gle##y); \
+        }                                                   \
     } while(false)
 
 // if(FAILED(x)) { return hresult; }
@@ -326,14 +332,6 @@ template <typename InterfaceType> InterfaceType *SafeAcquire(InterfaceType *newO
 
 //////////////////////////////////////////////////////////////////////
 
-template <typename InterfaceType> void SafeSet(InterfaceType **currentObject, InterfaceType *newObject)
-{
-    SafeAcquire(newObject);
-    SafeRelease(&currentObject);
-    currentObject = newObject;
-}
-
-//////////////////////////////////////////////////////////////////////
 // These window message crackers are missing from windowsx.h
 
 #define HANDLE_WM_DPICHANGED(hwnd, wParam, lParam, fn) \

@@ -44,8 +44,14 @@ namespace
             break;
 
         default:
-            uint scan_code = MapVirtualKeyEx(key, MAPVK_VK_TO_VSC, keyboard_layout);
-            GetKeyNameTextW((scan_code & 0x7f) << 16, key_name_buffer, _countof(key_name_buffer));
+            // _EX gives 0xE0xx for extended keys: without bit 24 GetKeyNameText names the numpad
+            // key which shares the scan code (Left arrow comes out as "Num 4")
+            uint scan_code = MapVirtualKeyExW(key, MAPVK_VK_TO_VSC_EX, keyboard_layout);
+            LONG lparam = static_cast<LONG>((scan_code & 0xff) << 16);
+            if((scan_code & 0xff00) == 0xe000) {
+                lparam |= 1 << 24;
+            }
+            GetKeyNameTextW(lparam, key_name_buffer, _countof(key_name_buffer));
             key_name = std::wstring(key_name_buffer);
             break;
         }

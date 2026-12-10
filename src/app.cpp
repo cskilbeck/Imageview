@@ -78,7 +78,6 @@ namespace
 
 #include "shader_inc/vs_rectangle.h"
 #include "shader_inc/ps_texture.h"
-#include "shader_inc/ps_copy_texture.h"
 #include "shader_inc/ps_solid.h"
 #include "shader_inc/ps_stripe.h"
 
@@ -91,14 +90,6 @@ namespace
     };
 
     //////////////////////////////////////////////////////////////////////
-    // WM_USER messages for file_loader thread
-
-    enum loader_thread_user_message_t : uint
-    {
-        WM_LOAD_FILE = WM_USER    // please load this file (lparam -> filepath)
-    };
-
-    //////////////////////////////////////////////////////////////////////
     // types of WM_COPYDATA messages that can be sent
 
     enum class copydata_t : DWORD
@@ -108,30 +99,6 @@ namespace
 
     //////////////////////////////////////////////////////////////////////
     // selection admin
-
-    // how, if at all, is the selection being modified
-    enum select_mode_t
-    {
-        // no selection defined
-        // on mouse click followed by mouse move more than threshold, set select_anchor.xy = mouse.xy
-        select_mode_none = 0,
-
-        // dragging a corner
-        // set select_current.xy = mouse.xy
-        select_mode_dragging_corner = 1,
-
-        // dragging top or bottom edge
-        // set select_current.y = mouse.y
-        select_mode_dragging_vertical = 2,
-
-        // dragging left or right edge
-        // set select_current.x = mouse.x
-        select_mode_dragging_horizontal = 3,
-
-        // dragging whole selection (grabbed inside the rectangle)
-        // set select_current and select_anchor
-        select_mode_dragging_all = 2,
-    };
 
     // where on selection is mouse hovering
     enum selection_hover_t : uint
@@ -192,8 +159,9 @@ namespace
     //////////////////////////////////////////////////////////////////////
     // fonts are hard coded for now, embedded as resources
 
-    wchar const *label_font_family_name{ L"Noto Sans" };
-    wchar const *banner_font_family_name{ L"Roboto Mono" };
+    // banner (filename, messages) is proportional, labels (coordinates, sizes) are monospaced
+    wchar const *banner_font_family_name{ L"Noto Sans" };
+    wchar const *label_font_family_name{ L"Roboto Mono" };
 
     // folder containing most recently loaded file (so we know if a folder scan is in the same folder as current file)
     std::wstring current_folder;
@@ -233,7 +201,6 @@ namespace
     uint scanner_thread_id{ (uint)-1 };
 
     // file loading happens in this thread
-    uint file_loader_thread_id{ (uint)-1 };
 
     // set this to signal that the application is exiting
     // all threads should quit asap when this is set
@@ -264,7 +231,6 @@ namespace
 
     // prefetch size probe results for the current folder (0 = can't be loaded, don't retry)
     std::unordered_map<std::wstring, uint64> prefetch_sizes;
-    std::mutex cache_mutex;
 
     // how many times WM_SHOWWINDOW (because startup hassle)
     int window_show_count{ 0 };
@@ -329,7 +295,6 @@ namespace
     ComPtr<ID3D11PixelShader> solid_shader;
     ComPtr<ID3D11PixelShader> stripe_shader;
 
-    ComPtr<ID3D11PixelShader> copy_texture_shader;
 
     ComPtr<ID3D11VertexShader> vertex_shader;
 
@@ -460,6 +425,12 @@ namespace
     // automation: make the next Present() report DXGI_ERROR_DEVICE_REMOVED
     bool simulate_device_lost{ false };
 
+    // full path of a file the user explicitly opened, added to Recent when it's shown (see load_image)
+    std::wstring recent_pending;
+
+    // automation: make the next show_image fail as if create_texture had
+    bool fail_next_texture{ false };
+
     // automation: count of each message received by WndProc (see 'message_stats')
     std::map<UINT, uint64> message_counts;
 #endif
@@ -558,18 +529,9 @@ namespace
 
         HRESULT load_hr = f->hresult;
 
+        // failed loads are normally reported by on_file_load_complete and never get here (a bad
+        // file on the command line leaves the window open with the error in the banner)
         if(FAILED(load_hr)) {
-
-            // if this is the first file being loaded and there was a file loading error
-            if(load_hr != HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED) && files_loaded == 0) {
-
-                error_message_box(f->filename, load_hr);
-
-                // bit harsh, quitting here...?
-                DestroyWindow(window);
-            }
-
-            // and in any case, set banner message to error text
             std::wstring err_str = windows_error_message(load_hr);
             std::wstring name;
             CHK_HR(file::get_filename(f->filename, name));
@@ -816,7 +778,10 @@ namespace
     // load an image file or get it from the cache (or notice that it's
     // already being loaded and just let it arrive later)
 
-    HRESULT load_image(std::wstring const &filename)
+    // explicit: the user asked for this file (command line, open dialog, recent menu, paste/drop)
+    // rather than arrowing to it, so it goes into Recent when it's shown
+
+    HRESULT load_image(std::wstring const &filename, bool explicit_open = false)
     {
         if(filename.empty()) {
             return E_INVALIDARG;
@@ -831,6 +796,9 @@ namespace
         CHK_HR(file::get_full_path(filename, fullpath));
         CHK_HR(file::get_filename(fullpath, name));
         CHK_HR(file::get_path(fullpath, folder));
+
+        // the most recent request wins: arrowing away before it shows means it isn't wanted
+        recent_pending = explicit_open ? fullpath : std::wstring{};
 
         if(folder.empty()) {
             folder = L".";
@@ -918,9 +886,7 @@ namespace
 
         requested_file = fl;
 
-        // ask the loader thread to load it
-
-        PostThreadMessage(file_loader_thread_id, WM_LOAD_FILE, 0, reinterpret_cast<LPARAM>(fl));
+        start_file_loader(fl, false);
 
         return S_OK;
     }
@@ -970,7 +936,7 @@ namespace
             }
             return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
         }
-        return load_image(filepath);
+        return load_image(filepath, true);
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -1149,7 +1115,6 @@ namespace
 
         if(settings.cache_size_mb != old_settings.cache_size_mb) {
             {
-                std::lock_guard lock(cache_mutex);
                 trim_cache(0);
             }
             warm_cache();
@@ -1163,7 +1128,6 @@ namespace
             }
             big_tiles.clear();
             {
-                std::lock_guard lock(cache_mutex);
                 for(auto &fl : loaded_files) {
                     delete fl.second;
                 }
@@ -1728,7 +1692,7 @@ namespace
         }
 
         if(filepath != null) {
-            return load_image(filepath);
+            return load_image(filepath, true);
         }
         return S_OK;
     }
@@ -2039,7 +2003,7 @@ namespace
 
         // TODO (chs): localization
 
-        CHK_HR(dwrite_factory->CreateTextFormat(label_font_family_name,
+        CHK_HR(dwrite_factory->CreateTextFormat(banner_font_family_name,
                                                 font_collection.Get(),
                                                 weight,
                                                 style,
@@ -2047,7 +2011,7 @@ namespace
                                                 banner_font_size,
                                                 L"en-us",
                                                 banner_format.ReleaseAndGetAddressOf()));
-        CHK_HR(dwrite_factory->CreateTextFormat(banner_font_family_name,
+        CHK_HR(dwrite_factory->CreateTextFormat(label_font_family_name,
                                                 font_collection.Get(),
                                                 weight,
                                                 style,
@@ -2055,6 +2019,9 @@ namespace
                                                 label_font_size,
                                                 L"en-us",
                                                 label_format.ReleaseAndGetAddressOf()));
+
+        // the selection labels are sized from this, it changes with the dpi
+        CHK_HR(measure_string(L"X 9999 Y 9999", label_format.Get(), label_pad, small_label_size));
 
         return S_OK;
     }
@@ -2109,7 +2076,6 @@ namespace
         texture_shader.Reset();
         solid_shader.Reset();
         stripe_shader.Reset();
-        copy_texture_shader.Reset();
         vertex_shader.Reset();
         sampler_state.Reset();
         constant_buffer.Reset();
@@ -2244,11 +2210,6 @@ namespace
         CHK_HR(d3d_device->CreatePixelShader(ps_texture_bin, sizeof(ps_texture_bin), null, &texture_shader));
         D3D_SET_NAME(texture_shader);
 
-        CHK_HR(d3d_device->CreatePixelShader(
-            ps_copy_texture_bin, sizeof(ps_copy_texture_bin), null, &copy_texture_shader));
-
-        D3D_SET_NAME(copy_texture_shader);
-
         CHK_HR(d3d_device->CreatePixelShader(ps_stripe_bin, sizeof(ps_stripe_bin), null, &stripe_shader));
         D3D_SET_NAME(stripe_shader);
 
@@ -2290,8 +2251,6 @@ namespace
         dpi = get_window_dpi(window);
 
         CHK_HR(create_text_formats());
-
-        CHK_HR(measure_string(L"X 9999 Y 9999", label_format.Get(), label_pad, small_label_size));
 
         return S_OK;
     }
@@ -2562,22 +2521,43 @@ namespace
 
         std::wstring path;
 
-        CHK_HR(file::get_path(owned_path.get(), path));
+        file::folder_scan_result *results = null;
 
-        LOG_INFO(L"Scan folder {}", path);
+        HRESULT hr = file::get_path(owned_path.get(), path);
 
-        file::scan_folder_sort_field sort_field = file::scan_folder_sort_field::name;
-        file::scan_folder_sort_order order = file::scan_folder_sort_order::ascending;
+        if(SUCCEEDED(hr)) {
 
-        file::folder_scan_result *results;
+            LOG_INFO(L"Scan folder {}", path);
 
-        CHK_HR(scan_folder(path, sort_field, order, &results, quit_event));
+            file::scan_folder_sort_field sort_field = file::scan_folder_sort_field::name;
+            file::scan_folder_sort_order order = file::scan_folder_sort_order::ascending;
+
+            hr = scan_folder(path, sort_field, order, &results, quit_event);
+        }
+
+        // quitting? nobody wants to know
+        if(WaitForSingleObject(quit_event, 0) == WAIT_OBJECT_0) {
+            delete results;
+            return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
+        }
+
+        // tell the UI either way, else it waits for the scan forever
+        if(FAILED(hr)) {
+            LOG_ERROR(L"Can't scan folder {}: {}", owned_path.get(), windows_error_message(hr));
+            delete results;
+            results = new(std::nothrow) file::folder_scan_result();
+            if(results == null) {
+                return E_OUTOFMEMORY;
+            }
+            results->path = path.empty() ? std::wstring(owned_path.get()) : path;
+            results->hr = hr;
+        }
 
         // send the results to the window, it will forward them to the app
         WaitForSingleObject(window_created_event, INFINITE);
         SendMessage(window, app::WM_FOLDER_SCAN_COMPLETE, 0, reinterpret_cast<LPARAM>(results));
 
-        return S_OK;
+        return hr;
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -2604,24 +2584,6 @@ namespace
             }
         }
         return true;
-    }
-
-    //////////////////////////////////////////////////////////////////////
-    // file_loader_thread waits for file load requests and kicks off
-    // threads for each one
-
-    void file_loader_function()
-    {
-        std::vector<MSG> messages;
-
-        while(get_thread_messages(messages)) {
-            for(auto const &msg : messages) {
-                if(msg.message == WM_LOAD_FILE) {
-                    start_file_loader(reinterpret_cast<image::image_file *>(msg.lParam), false);
-                }
-            }
-        }
-        LOG_INFO(L"File loader thread exit");
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -2714,8 +2676,17 @@ namespace
             return;
         }
 
-        LOG_INFO(L"{} images found in {}", scan_result->files.size(), scan_result->path);
+        if(FAILED(scan_result->hr)) {
+            // TODO (chs): localize
+            set_message(std::format(L"Can't list the files in {} - {}",
+                                    scan_result->path,
+                                    windows_error_message(scan_result->hr)),
+                        5);
+        } else {
+            LOG_INFO(L"{} images found in {}", scan_result->files.size(), scan_result->path);
+        }
 
+        // an empty list if it failed: no next/prev, but the scan isn't pending any more
         current_folder_scan.reset(scan_result);
 
         for(auto &fl : loaded_files) {
@@ -2785,7 +2756,6 @@ namespace
         loading_files.erase(f->filename);
         loaded_files[f->filename] = f;
 
-        std::lock_guard lock(cache_mutex);
 
         // update cache total size
         cache_in_use += f->total_size();
@@ -3001,11 +2971,9 @@ namespace
             { ID_VIEW_FULLSCREEN, check_fullscreen },
             { ID_VIEW_FIXEDGRID, check_fixedgrid },
             { ID_ZOOM_1, got_image },
-            { ID_ZOOM_ALL, got_image },
             { ID_ZOOM_CENTER, got_image },
             { ID_ZOOM_FIT, got_image },
             { ID_ZOOM_SHRINKTOFIT, got_image },
-            { ID_ZOOM_ORIGINAL, got_image },
             { ID_ZOOM_RESET, got_image },
             { ID_ZOOM_SELECTION, got_image },
         };
@@ -3089,9 +3057,12 @@ namespace
         settings.fullscreen = !settings.fullscreen;
 
         DWORD style = WS_OVERLAPPEDWINDOW;
-        DWORD ex_style = 0;
+
+        // keep WS_EX_NOREDIRECTIONBITMAP (DirectComposition) etc
+        DWORD ex_style = static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE));
 
         if(settings.fullscreen) {
+            settings.window_placement.length = sizeof(WINDOWPLACEMENT);
             GetWindowPlacement(window, &settings.window_placement);
             LOG_INFO(L"toggle_fullscreen: {}", rect_to_string(settings.window_placement.rcNormalPosition));
             style = WS_POPUP;
@@ -3521,6 +3492,7 @@ namespace
         f.img.width = width;
         f.img.height = height;
         f.img.row_pitch = static_cast<uint>(pitch);
+        f.img.has_alpha = current_file->img.has_alpha;
 
         CHK_HR(image::make_overview(&f));
 
@@ -4193,6 +4165,32 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
+    // a file was written: anything cached from it is out of date
+
+    void forget_cached_file(std::wstring const &filename)
+    {
+
+        for(auto it = loaded_files.begin(); it != loaded_files.end(); ++it) {
+            bool differ = true;
+            if(FAILED(file::paths_are_different(it->first, filename, differ)) || differ) {
+                continue;
+            }
+            prefetch_sizes.erase(it->first);
+            image::image_file *f = it->second;
+            if(f == current_file) {
+                // still showing it, drop it when something else is shown
+                f->stale = true;
+            } else {
+                LOG_DEBUG(L"Dropping cached {} (saved over)", f->filename);
+                cache_in_use -= f->total_size();
+                loaded_files.erase(it);
+                delete f;
+            }
+            return;
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////
     // save the current image (with current flip/rotate applied)
 
     HRESULT save_current_image(std::wstring const &filename)
@@ -4200,7 +4198,12 @@ namespace
         if(current_file == null) {
             return E_NOT_VALID_STATE;
         }
-        CHK_HR(image::save(filename, current_file->img, display_mapping()));
+        // where the pixels came from a file (not the clipboard or a crop) copy what metadata we can
+        std::vector<byte> const *source = current_file->bytes.empty() ? null : &current_file->bytes;
+
+        CHK_HR(image::save(filename, current_file->img, display_mapping(), source));
+
+        forget_cached_file(filename);
 
         FILETIME now;
         GetSystemTimeAsFileTime(&now);
@@ -4336,7 +4339,7 @@ namespace
         case ID_FILE_OPEN: {
             std::wstring selected_filename;
             if(SUCCEEDED(dialog::open_file(window, selected_filename))) {
-                load_image(selected_filename);
+                load_image(selected_filename, true);
             }
         } break;
 
@@ -4395,6 +4398,11 @@ namespace
 
     LRESULT OnNCCreate(HWND hwnd, LPCREATESTRUCT lpCreateStruct)
     {
+        // the default handling sets the window text (and more), do it first
+        if(!FORWARD_WM_NCCREATE(hwnd, lpCreateStruct, DefWindowProcW)) {
+            return FALSE;
+        }
+
         window = hwnd;
 
         RAWINPUTDEVICE Rid[1];
@@ -4418,6 +4426,7 @@ namespace
             // set the window placement but keep the window hidden
 
             WINDOWPLACEMENT hidden = settings.window_placement;
+            hidden.length = sizeof(WINDOWPLACEMENT);
             hidden.flags = 0;
             hidden.showCmd = SW_HIDE;
             SetWindowPlacement(window, &hidden);
@@ -4897,6 +4906,7 @@ namespace
         file_dropper.TerminateDragDropHelper();
 
         if(!settings.fullscreen) {
+            settings.window_placement.length = sizeof(WINDOWPLACEMENT);
             GetWindowPlacement(window, &settings.window_placement);
             if(settings.window_placement.showCmd == SW_SHOWMINIMIZED ||
                settings.window_placement.showCmd == SW_MINIMIZE ||
@@ -4923,14 +4933,27 @@ namespace
 
         if(!ignore_dpi_for_a_moment) {
 
-            uint new_dpi = xdpi;
+            // the window is resized by the same ratio (new_rect), so everything in window pixels scales
+            // target_rect too, else an animation in progress heads for where the image was at the old dpi
+            float ratio = static_cast<float>(xdpi) / dpi;
 
-            current_rect.w = (current_rect.w * new_dpi) / dpi;
-            current_rect.h = (current_rect.h * new_dpi) / dpi;
+            // scale about the window centre: the resize (OnNCCalcSize) then keeps the
+            // image's offset from the centre, so the point in the middle stays in the middle
+            float cx = window_width / 2.0f;
+            float cy = window_height / 2.0f;
+            for(rect_f *r : { &current_rect, &target_rect }) {
+                r->x = cx - (cx - r->x) * ratio;
+                r->y = cy - (cy - r->y) * ratio;
+                r->w *= ratio;
+                r->h *= ratio;
+            }
 
-            dpi = static_cast<float>(new_dpi);
+            dpi = static_cast<float>(xdpi);
 
-            create_text_formats();
+            HRESULT hr = create_text_formats();
+            if(FAILED(hr)) {
+                LOG_ERROR(L"Can't create text formats for dpi {}: {}", xdpi, windows_error_message(hr));
+            }
 
             MoveWindow(window, new_rect->left, new_rect->top, rect_width(*new_rect), rect_height(*new_rect), true);
         }
@@ -5330,8 +5353,21 @@ namespace
                                       .str());
             }
 
+            // the app's recent list (Explorer's Recent isn't touched under automation)
+            std::vector<std::string> recent;
+            {
+                std::vector<std::wstring> recent_names;
+                if(SUCCEEDED(recent_files::get_files(recent_names))) {
+                    for(auto const &name : recent_names) {
+                        recent.push_back(json_string(name));
+                    }
+                }
+            }
+
             json_object cache;
             cache.add("in_use_bytes", cache_in_use)
+                .add_raw("recent", json_array(recent))
+                .add("recent_pending", recent_pending)
                 .add("size_mb", settings.cache_size_mb)
                 .add_raw("loaded", json_array(loaded))
                 .add_raw("loading", json_array(loading))
@@ -5749,6 +5785,11 @@ namespace
                 return result;
             }
 
+            if(cmd == L"fail_next_texture") {
+                fail_next_texture = true;
+                return ok_response();
+            }
+
             if(cmd == L"simulate_device_lost") {
                 // next Present() reports DXGI_ERROR_DEVICE_REMOVED, exercising the recovery path
                 simulate_device_lost = true;
@@ -5811,7 +5852,9 @@ namespace
                     return error_response("nothing has the focus");
                 }
                 BYTE keys[256];
-                GetKeyboardState(keys);
+                if(!GetKeyboardState(keys)) {
+                    return error_response(HRESULT_FROM_WIN32(GetLastError()), "GetKeyboardState");
+                }
                 BYTE saved_shift = keys[VK_SHIFT];
                 BYTE saved_ctrl = keys[VK_CONTROL];
                 if(shift || ctrl) {
@@ -5855,7 +5898,12 @@ namespace
                     if(h == null) {
                         return error_response(E_OUTOFMEMORY, "GlobalAlloc");
                     }
-                    memcpy(GlobalLock(h), text.c_str(), bytes);
+                    void *p = GlobalLock(h);
+                    if(p == null) {
+                        GlobalFree(h);
+                        return error_response(E_OUTOFMEMORY, "GlobalLock");
+                    }
+                    memcpy(p, text.c_str(), bytes);
                     GlobalUnlock(h);
                     FORMATETC f{ CF_UNICODETEXT, null, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
                     STGMEDIUM m{};
@@ -5973,7 +6021,7 @@ namespace
         case WM_ENTERIDLE:
             break;
         default:
-            LOG_DEBUG(L"({:04x}) {} {:08x} {:08x}", message, get_wm_name(message), wParam, lParam);
+            LOG_DEBUG(L"({:04x}) {} {:08x} {:08x}", message, get_wm_name(message), wParam, static_cast<uintptr_t>(lParam));
             break;
         }
 #endif
@@ -6190,14 +6238,8 @@ namespace
         // the tile workers may be reading the old current image
         big_tiles.clear();
 
-        rotation = rotate_0;
-
-        current_file = f;
-
         FILETIME now;
         GetSystemTimeAsFileTime(&now);
-
-        std::wstring name;
 
         // hresult from load_file
         HRESULT hr = f->hresult;
@@ -6206,13 +6248,13 @@ namespace
         ComPtr<ID3D11ShaderResourceView> new_srv;
 
         if(d3d_device.Get() == null) {
-            CHK_HR(create_device());
+            hr = create_device();
         }
 
-        // EXIF prompt mode: ask once it's on screen (see on_exif_prompt)
-        // don't ask here: the message box's modal loop can re-enter show_image and free f
-        if(SUCCEEDED(hr) && f->orientation_pending) {
-            PostMessageW(window, app::WM_EXIF_PROMPT, 0, 0);
+        // automation: exercise the failure path
+        if(SUCCEEDED(hr) && fail_next_texture) {
+            fail_next_texture = false;
+            hr = E_OUTOFMEMORY;
         }
 
         // or hresult from create_texture
@@ -6220,16 +6262,77 @@ namespace
             hr = create_texture(d3d_device.Get(), d3d_context.Get(), &new_texture, &new_srv, f);
         }
 
-        // set texture as current
-        if(SUCCEEDED(hr)) {
+        if(FAILED(hr)) {
 
+            set_message(load_error_message(f->filename, hr), 3);
+
+            if(current_file == f) {
+
+                // its pixels changed (e.g. EXIF orientation applied) but can't be shown: show
+                // nothing rather than a texture which doesn't match them
+                image_texture.Reset();
+                image_texture_view.Reset();
+                current_file = null;
+                image_width = image_height = 0;
+                texture_width = texture_height = 0;
+                actual_texture_width = actual_texture_height = 0;
+                clear_selection();
+                setup_window_text();
+
+            } else if(current_file != null && current_file->is_decoded() && image_texture.Get() != null) {
+
+                // carry on showing the current one
+                big_tiles.set_image(current_file->img, actual_texture_width, actual_texture_height);
+            }
+            return hr;
+        }
+
+        // something saved over the previous image while it was shown, it's out of date
+        image::image_file *previous = current_file;
+
+        rotation = rotate_0;
+
+        current_file = f;
+
+        if(previous != null && previous != f && previous->stale && !previous->is_clipboard) {
+            auto found = loaded_files.find(previous->filename);
+            if(found != loaded_files.end() && found->second == previous) {
+                cache_in_use -= previous->total_size();
+                loaded_files.erase(found);
+                delete previous;
+            }
+        }
+
+        // EXIF prompt mode: ask once it's on screen (see on_exif_prompt)
+        // don't ask here: the message box's modal loop can re-enter show_image and free f
+        if(f->orientation_pending) {
+            PostMessageW(window, app::WM_EXIF_PROMPT, 0, 0);
+        }
+
+        // set texture as current
+        {
             if(!f->is_clipboard) {
                 settings.last_file_loaded = f->filename;
                 settings_ui::new_settings_update();
 
-                // best-effort: may fail on read-only files or volumes
-                (void)file::set_access_time(f->filename, now);
-                recent_files::add(f->filename, now);
+                // only files the user opened go into Recent, not every one arrowed through
+                bool add_to_recent = !recent_pending.empty() && _wcsicmp(recent_pending.c_str(), f->filename.c_str()) == 0;
+                if(add_to_recent) {
+                    recent_pending.clear();
+                }
+
+                // both touch the file system/shell (opening the file again, SHAddToRecentDocs
+                // makes a shortcut) so do them in the background, best effort
+                thread_pool.queue_work(null, [name = f->filename, now, add_to_recent]() {
+                    HRESULT com_hr = CoInitializeEx(null, COINIT_APARTMENTTHREADED);
+                    (void)file::set_access_time(name, now);
+                    if(add_to_recent) {
+                        recent_files::add(name, now);
+                    }
+                    if(SUCCEEDED(com_hr)) {
+                        CoUninitialize();
+                    }
+                });
             }
 
             image_texture.Attach(new_texture.Detach());
@@ -6278,12 +6381,8 @@ namespace
                 std::wstring msg{ std::format(L"{} {}", f->filename, dims_text()) };
                 set_message(msg, fade_time);
             }
-
-        } else {
-
-            set_message(load_error_message(f->filename, hr), 3);
         }
-        return hr;
+        return S_OK;
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -6456,8 +6555,6 @@ namespace
 
         CHK_HR(thread_pool.create_thread_with_message_pump(&scanner_thread_id, []() { scanner_function(); }));
 
-        CHK_HR(thread_pool.create_thread_with_message_pump(&file_loader_thread_id, []() { file_loader_function(); }));
-
         main_stopwatch.report(L"create some threads");
 
         // tee up a loadimage if specified on the command line
@@ -6473,7 +6570,7 @@ namespace
 
         WNDCLASSEXW wcex;
         mem_clear(&wcex);
-        wcex.cbSize = sizeof(WNDCLASSEXA);
+        wcex.cbSize = sizeof(WNDCLASSEXW);
         wcex.style = CS_HREDRAW | CS_VREDRAW;
         wcex.lpfnWndProc = WndProc;
         wcex.hInstance = app::instance;

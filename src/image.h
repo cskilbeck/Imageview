@@ -44,6 +44,10 @@ namespace imageview::image
         uint height;           // height in pixels
         uint row_pitch;        // row_pitch of buffer, almost certainly redundant
 
+        // pixels are straight (not premultiplied) alpha. false if every alpha is 255 (so the GPU
+        // upload needn't premultiply), true if there might be transparency
+        bool has_alpha{ true };
+
         size_t size() const
         {
             return static_cast<size_t>(row_pitch) * height;
@@ -62,6 +66,13 @@ namespace imageview::image
     //////////////////////////////////////////////////////////////////////
     // maps output pixel (x, y) to source pixel (x0 + xx * x + xy * y, y0 + yx * x + yy * y)
     // where each of xx, xy, yx, yy is -1, 0 or 1 (an axis aligned flip/rotate, maybe offset for a crop)
+
+    // straight alpha to premultiplied, rounded: (c * a) / 255
+    inline byte premultiply(uint c, uint a)
+    {
+        uint t = c * a + 128;
+        return static_cast<byte>((t + (t >> 8)) >> 8);
+    }
 
     struct pixel_mapping
     {
@@ -122,6 +133,7 @@ namespace imageview::image
         bool is_cache_load{ false };     // true if being loaded just for cache (don't call warm_cache when it arrives)
         std::vector<byte> pixels;        // decoded pixels from the file, format is always BGRA32
         bool is_clipboard{ false };      // is it the dummy clipboard image_file?
+        bool stale{ false };             // the file was saved over while this was current: drop it from the cache when it isn't
 
         // what to do with EXIF orientation - copied from settings by the UI thread when the
         // image_file is created, so decode() (on a worker thread) doesn't read settings
@@ -196,12 +208,13 @@ namespace imageview::image
     HRESULT encode_png_to_hglobal(byte const *pixels, uint w, uint h, HGLOBAL *result);
 
     // save mapping m of src (e.g. with the current flip/rotate) to a file, the format is from the extension
-    HRESULT save(std::wstring const &filename, image_t const &src, pixel_mapping const &m);
+    // source_file (optional): the original file's bytes, to copy its resolution and (JPEG to JPEG) EXIF from
+    // the file is written to a temp file and then replaces the target, so a failed save leaves it alone
+    HRESULT save(std::wstring const &filename,
+                 image_t const &src,
+                 pixel_mapping const &m,
+                 std::vector<byte> const *source_file = null);
 
     // image transforms
 
-    HRESULT image_flip_horizontal(image_t &image);
-    HRESULT image_flip_vertical(image_t &image);
-    HRESULT image_rotate_clockwise(image_t &image);
-    HRESULT image_rotate_counter_clockwise(image_t &image);
 }

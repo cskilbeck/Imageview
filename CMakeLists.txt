@@ -6,6 +6,7 @@ option(IMAGEVIEW_AUTOMATION
     "Compile in the test automation pipe server (only active when the IMAGEVIEW_AUTOMATION env var is set at runtime)"
     ON)
 option(IMAGEVIEW_CODE_ANALYSIS "Run MSVC code analysis (/analyze) with imageview.ruleset" OFF)
+option(IMAGEVIEW_DIRECTCOMPOSITION "Present through DirectComposition (needs Windows 8)" OFF)
 
 # Locate fxc.exe from the Windows SDK for HLSL shader compilation
 file(GLOB WINSDK_BIN_DIRS "$ENV{ProgramFiles\(x86\)}/Windows Kits/10/bin/*/x64")
@@ -47,7 +48,6 @@ function(compile_hlsl_shader SHADER_NAME SHADER_TYPE)
 endfunction()
 
 compile_hlsl_shader(vs_rectangle vs_5_0)
-compile_hlsl_shader(ps_copy_texture ps_5_0)
 compile_hlsl_shader(ps_solid ps_5_0)
 compile_hlsl_shader(ps_stripe ps_5_0)
 compile_hlsl_shader(ps_texture ps_5_0)
@@ -144,10 +144,12 @@ set_target_properties(imageview PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 
+# the build dir first: the generated shader_inc/*.h must win over any stale shader_inc/ left in
+# the source tree by the old Visual Studio build (it is .gitignored, so easy to miss)
 target_include_directories(imageview PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
 target_precompile_headers(imageview PRIVATE src/pch.h)
@@ -161,6 +163,7 @@ target_compile_definitions(imageview PRIVATE
     $<$<CONFIG:Debug>:_DEBUG>
     $<$<NOT:$<CONFIG:Debug>>:NDEBUG>
     IMAGEVIEW_AUTOMATION=$<BOOL:${IMAGEVIEW_AUTOMATION}>
+    USE_DIRECTCOMPOSITION=$<BOOL:${IMAGEVIEW_DIRECTCOMPOSITION}>
 )
 
 if(MSVC)

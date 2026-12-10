@@ -427,6 +427,14 @@ namespace imageview
         if(grid_multiplier > 7) {
             grid_multiplier = 1;
         }
+
+        // window placement comes from the registry as raw bytes
+        window_placement.length = sizeof(WINDOWPLACEMENT);
+        RECT const &r = window_placement.rcNormalPosition;
+        if(r.right <= r.left || r.bottom <= r.top || r.right - r.left > 32768 || r.bottom - r.top > 32768) {
+            window_placement.rcNormalPosition = {};
+            first_run = true;    // so the default size and position are used
+        }
     }
 
     //////////////////////////////////////////////////////////////////////

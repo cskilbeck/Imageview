@@ -189,9 +189,20 @@ namespace imageview::tiles
 
                 if(scale == 1) {
                     byte const *row = im.pixels + static_cast<size_t>(std::clamp<int64>(ly, 0, max_y)) * im.row_pitch;
-                    uint32 *d32 = reinterpret_cast<uint32 *>(d);
-                    for(uint c = 0; c < S; ++c) {
-                        d32[c] = *reinterpret_cast<uint32 const *>(row + xs[c]);
+                    if(!im.has_alpha) {
+                        uint32 *d32 = reinterpret_cast<uint32 *>(d);
+                        for(uint c = 0; c < S; ++c) {
+                            d32[c] = *reinterpret_cast<uint32 const *>(row + xs[c]);
+                        }
+                    } else {
+                        for(uint c = 0; c < S; ++c) {
+                            byte const *px = row + xs[c];
+                            uint const a = px[3];
+                            *d++ = image::premultiply(px[0], a);
+                            *d++ = image::premultiply(px[1], a);
+                            *d++ = image::premultiply(px[2], a);
+                            *d++ = static_cast<byte>(a);
+                        }
                     }
                     continue;
                 }
@@ -203,19 +214,44 @@ namespace imageview::tiles
                     byte const *row = im.pixels + static_cast<size_t>(sy) * im.row_pitch;
                     size_t const *x = xs.data();
                     uint32 *a = acc.data();
-                    for(uint c = 0; c < S; ++c) {
-                        for(uint i = 0; i < scale; ++i) {
-                            byte const *px = row + *x++;
-                            a[0] += px[0];
-                            a[1] += px[1];
-                            a[2] += px[2];
-                            a[3] += px[3];
+                    if(!im.has_alpha) {
+                        for(uint c = 0; c < S; ++c) {
+                            for(uint i = 0; i < scale; ++i) {
+                                byte const *px = row + *x++;
+                                a[0] += px[0];
+                                a[1] += px[1];
+                                a[2] += px[2];
+                                a[3] += px[3];
+                            }
+                            a += 4;
                         }
-                        a += 4;
+                    } else {
+                        // premultiplied sums: colour * alpha (up to 255 * 255 * 64 for level 3, fits)
+                        for(uint c = 0; c < S; ++c) {
+                            for(uint i = 0; i < scale; ++i) {
+                                byte const *px = row + *x++;
+                                uint32 const al = px[3];
+                                a[0] += px[0] * al;
+                                a[1] += px[1] * al;
+                                a[2] += px[2] * al;
+                                a[3] += al;
+                            }
+                            a += 4;
+                        }
                     }
                 }
-                for(size_t i = 0; i < acc.size(); ++i) {
-                    d[i] = static_cast<byte>((acc[i] + round) >> shift);
+                if(!im.has_alpha) {
+                    for(size_t i = 0; i < acc.size(); ++i) {
+                        d[i] = static_cast<byte>((acc[i] + round) >> shift);
+                    }
+                } else {
+                    uint32 const div = 255u << shift;
+                    for(size_t i = 0; i < acc.size(); i += 4) {
+                        d[i + 0] = static_cast<byte>((acc[i + 0] + div / 2) / div);
+                        d[i + 1] = static_cast<byte>((acc[i + 1] + div / 2) / div);
+                        d[i + 2] = static_cast<byte>((acc[i + 2] + div / 2) / div);
+                        d[i + 3] = static_cast<byte>((acc[i + 3] + round) >> shift);
+                    }
                 }
             }
             return true;
@@ -439,7 +475,7 @@ namespace imageview::tiles
             int level = -1;
             if(s > overview_scale * 1.02) {
                 int l = s >= 1 ? 0 : static_cast<int>(floor(log2(1.0 / s)));
-                if(1.0 / (1 << l) > overview_scale * 1.05) {
+                if(ldexp(1.0, -l) > overview_scale * 1.05) {
                     level = l;
                 }
             }

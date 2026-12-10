@@ -18,7 +18,7 @@ namespace
                                  std::wstring const &expected_value,
                                  bool &is_correct)
     {
-        DWORD value_size;
+        DWORD value_size = 0;    // bytes, including the terminator
         LSTATUS l = RegGetValueW(key, path.c_str(), name.c_str(), RRF_RT_REG_SZ, null, null, &value_size);
 
         if(l == ERROR_PATH_NOT_FOUND || l == ERROR_FILE_NOT_FOUND) {
@@ -27,7 +27,8 @@ namespace
         CHK_LSTATUS(l);
 
         std::wstring value;
-        value.resize(value_size);
+        value.resize(value_size / sizeof(wchar) + 1);
+        value_size = static_cast<DWORD>(value.size() * sizeof(wchar));
         CHK_LSTATUS(RegGetValueW(key, path.c_str(), name.c_str(), RRF_RT_REG_SZ, null, value.data(), &value_size));
 
         while(!value.empty() && value.back() == '\0') {

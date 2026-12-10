@@ -366,40 +366,58 @@ python tools/ivctl.py launch --fresh       # add --release to test the Release b
 
 ## P3 - low / correctness nits
 
-### [ ] IV-25 `CHK_NULL` pops a modal message box from anywhere
+### [x] IV-25 `CHK_NULL` pops a modal message box from anywhere
 - **Where:** `util.h` `_DO_NULL` → `display_error()`.
 - **Fix:** make `CHK_NULL` behave like the other macros (log and return `HRESULT_FROM_WIN32(GetLastError())`). Report errors to the user only at the UI layer.
 - **Verify:** `dialogs` stays empty in the failure-path tests above.
 
-### [ ] IV-26 `USE_DIRECTOMPOSITION` typo
+- **Done:** `_DO_NULL` logs and returns `HRESULT_FROM_WIN32(GetLastError())` (E_FAIL if no error was set) like the other macros. No message box.
+
+### [x] IV-26 `USE_DIRECTOMPOSITION` typo
 - **Where:** `pch.h` defines `USE_DIRECTOMPOSITION` but the code tests `USE_DIRECTCOMPOSITION`.
 - **Fix:** fix the spelling, and also fix `toggle_fullscreen()` resetting `GWL_EXSTYLE` to 0 (it would drop `WS_EX_NOREDIRECTIONBITMAP`). Make it a CMake option if it's wanted.
 - **Verify:** build with it set to 1 and run `screenshot`.
 
-### [ ] IV-27 Font family names crossed
+- **Done:**
+  - `USE_DIRECTCOMPOSITION` spelt correctly in `pch.h`, defaulting to 0.
+  - New CMake option `IMAGEVIEW_DIRECTCOMPOSITION` (OFF by default).
+  - `toggle_fullscreen` keeps the existing extended style.
+- **Result:** the DirectComposition build renders, and `screenshot` is correct before and after a fullscreen round trip.
+
+### [x] IV-27 Font family names crossed
 - **Where:** `create_text_formats()`: banner uses `label_font_family_name`, label uses `banner_font_family_name`.
 - **Fix:** decide which is intended (monospace for coordinates looks deliberate) and rename the variables to match.
 
-### [ ] IV-28 `copy_selection_to_texture` creates a USAGE_DEFAULT texture with CPU read access
+- **Done:** the names now match what's used: banner is Noto Sans, labels are Roboto Mono (the monospace for coordinates was deliberate). Rendering is unchanged.
+
+### [x] IV-28 `copy_selection_to_texture` creates a USAGE_DEFAULT texture with CPU read access
 - **Where:** `copy_selection_to_texture()`, first `CreateTexture2D`.
 - **Fix:** `CPUAccessFlags = 0` (it's copied to a staging texture anyway).
 - **Verify:** Debug build with the D3D debug layer: `select 0 0 10 10`, `command copy`, `command crop`. `log 0 50 D3D11` is clean and both commands succeed.
 
-### [~] IV-29 `HGLOBAL` leaks on clipboard error paths
+- **Obsolete:** `copy_selection_to_texture` was removed when copy/crop moved to the CPU (large-image work).
+
+### [x] IV-29 `HGLOBAL` leaks on clipboard error paths
 - **Where:** `copy_selection()`, `copy_pixels_as_png()`, `copy_string_to_clipboard()`.
 - **Fix:** `GlobalFree` on every failure path before ownership passes to `SetClipboardData`.
 
-- **Partly done:** `copy_selection()` and `encode_png_to_hglobal()` are fixed as part of IV-05. `copy_string_to_clipboard()` is still open.
+- **Done:** `copy_string_to_clipboard` uses `GMEM_MOVEABLE`, frees the block on every failure path (a deferred `GlobalFree` cancelled once `SetClipboardData` succeeds), and retries `OpenClipboard`.
 
-### [ ] IV-30 `WM_NCCREATE` not passed to `DefWindowProc`
+### [x] IV-30 `WM_NCCREATE` not passed to `DefWindowProc`
 - **Where:** `OnNCCreate()` / `WndProc`.
 - **Fix:** call `DefWindowProcW` (via `FORWARD_WM_NCCREATE`) and return its result.
 - **Verify:** `state.window.title` is correct immediately after `launch`.
 
-### [ ] IV-31 `WINDOWPLACEMENT.length` never initialised
+- **Done:** `OnNCCreate` forwards to `DefWindowProcW` first and fails creation if that fails.
+- **Result:** `state.window.title` is "ImageView" immediately after `launch`.
+
+### [x] IV-31 `WINDOWPLACEMENT.length` never initialised
 - **Where:** `settings_fields.h` default, `toggle_fullscreen()`, `OnDestroy()`.
 - **Fix:** set `length = sizeof(WINDOWPLACEMENT)` before each `GetWindowPlacement`. Validate loaded placement (length, rect non-empty).
 - **Verify:** `launch --fresh`, `command fullscreen`, `command fullscreen`, `kill`, `launch`. The window comes back at the same rect (`state.window.window_rect`).
+
+- **Done:** `length` is set before both `GetWindowPlacement` calls and in `OnNCCreate`. `settings_t::sanitize()` fixes the length, and treats an empty or more-than-32768 rect as a first run.
+- **Result:** the window rect (210,160)-(1110,760) survives a fullscreen round trip and a relaunch.
 
 ### [x] IV-32 Settings from the registry not validated (out-of-range enums/ranges)
 - **Where:** `settings.cpp` `parse_enum`, `parse_ranged`, `parse_uint`.
@@ -410,7 +428,7 @@ python tools/ivctl.py launch --fresh       # add --release to test the Release b
 - **Done** (with IV-07): `parse_ranged`/`parse_enum` validate against `settings_fields.h` min/max and the enum maps. `sanitize()` resets `grid_multiplier > 7`. The automation `setting` command uses the same validation.
 - **Result:** the old build accepted `zoom_button=7`, `dash_length=0` and `grid_multiplier=40` from the registry. The new one logs "Ignoring invalid setting" and keeps the defaults, and `setting zoom_button 7` is rejected.
 
-### [ ] IV-33 Save: non-atomic overwrite, metadata dropped, stale cache after overwrite; transform order check
+### [x] IV-33 Save: non-atomic overwrite, metadata dropped, stale cache after overwrite; transform order check
 - **Where:** `image::save()`, `save_current_image()`.
 - **Fix:**
   - Write to a temp file in the same folder, then `ReplaceFileW`/`MoveFileExW`.
@@ -421,59 +439,136 @@ python tools/ivctl.py launch --fresh       # add --release to test the Release b
   - Rotate 90 + flip H was checked during setup and saves correctly. Still check rotate 270 + flip V and rotate 180 + both flips: `load T/basic/quadrants_200x100.png`, apply the transform, `save`, then compare saved quadrant colours with a `screenshot`.
   - Save over the current file, `key right`, `key left`; the new content shows.
 
-### [ ] IV-34 `show_image` failure leaves `current_file` pointing at the new file with the old texture
+- **Done:**
+  - `image::save` encodes to `<name>.<tick>.imageview-tmp` in the same folder, then `ReplaceFileW` (keeps attributes and ACL) or `MoveFileExW`. The temp file is deleted on failure.
+  - Resolution is copied from the original file. EXIF is copied JPEG to JPEG, with orientation reset to 1 because the pixels are saved as shown.
+  - ICC isn't copied: decoded pixels are sRGB now (IV-44).
+  - `forget_cached_file()` drops the saved-over file from the cache. If it's the current image, it's marked `stale` and dropped once something else is shown.
+  - `paths_are_different` now normalises with `GetFullPathNameW` first. The save path and the cache keys differed only in slash direction, so the stale entry was never found.
+  - The `options`/commented-out swaps went with the save rewrite for large images.
+- **Result** (`low_batch2.py`):
+  - JPEG to JPEG keeps 7 of 7 EXIF tags, with orientation 1.
+  - Saving over a read-only file fails with "Access is denied", leaves it untouched, and leaves no temp files.
+  - Saving over the current file, or over a cached neighbour, shows the new content after `key right`/`key left`.
+  - Rotate 270 + flip V and rotate 180 + both flips save pixel-identical to the screen.
+
+### [x] IV-34 `show_image` failure leaves `current_file` pointing at the new file with the old texture
 - **Where:** `show_image()`.
 - **Fix:** only set `current_file`/`rotation` after the texture is created.
 - **Verify:** add a test hook to fail `create_texture` and check that `state.current_file` is unchanged.
 
-### [~] IV-35 Folder scan failure never reported; path buffer leaked on early return
+- **Done:**
+  - `show_image` creates the texture before touching `current_file`/`rotation`.
+  - On failure it shows the error, and the tile renderer goes back to the old image.
+  - If it was re-showing the same file, it drops to no image rather than showing a texture that doesn't match the pixels.
+  - New automation command `fail_next_texture`.
+- **Result:** after `fail_next_texture` + `load exif_rich.jpg`:
+  - `state.current_file` is still `coords_300x200.png`, with its title and texture, and the banner shows the error.
+  - The next load of the same file works.
+
+### [x] IV-35 Folder scan failure never reported; path buffer leaked on early return
 - **Where:** `do_folder_scan()`.
 - **Fix:** always send a result (with an hresult) to the UI. Free `folder_path` via RAII before any `CHK_HR`. Show a message on failure.
 - **Verify:** `load` a file in a folder you can read but not list (deny List Folder on a test dir). `state.folder.scan_pending` becomes false and a message is shown.
 
-- **Partly done:** `do_folder_scan` owns the path buffer via `unique_ptr` (fixed alongside IV-03). Failure reporting is still open.
+- **Done:** `do_folder_scan` always sends a `folder_scan_result` (new `hr` field; empty file list on failure) unless quitting. `on_folder_scanned` shows "Can't list the files in <folder> - <error>" for 5 s.
+- **Result:** with List Folder denied on a test dir, `load x.png` shows the image, `scan_pending` becomes false, and the message appears.
 
-### [ ] IV-36 Dead "first file failed → quit" branch in `display_image`
+### [x] IV-36 Dead "first file failed → quit" branch in `display_image`
 - **Where:** `display_image()`; failed loads never get there (`on_file_load_complete` handles them).
 - **Fix:** decide the intended behaviour for a bad file on the command line and implement it in `on_file_load_complete`, or delete the branch.
 
-### [ ] IV-37 DPI change leftovers
+- **Done:** branch deleted. A bad file on the command line leaves the window open with the error in the banner (the existing `on_file_load_complete` behaviour), which seems better than quitting.
+
+### [x] IV-37 DPI change leftovers
 - **Where:** `OnDpiChanged()`.
 - **Fix:** re-measure `small_label_size`, and scale `target_rect` as well as `current_rect`.
 - **Verify:** move the window between monitors with different scaling (manual), or `window` it onto the other monitor, then `screenshot`.
 
-### [ ] IV-38 Logging nits
+- **Done:**
+  - `small_label_size` is measured in `create_text_formats()`, so it is redone on a DPI change.
+  - `OnDpiChanged` scales `current_rect` and `target_rect` about the window centre, so the subsequent resize keeps the centre texel in the middle.
+  - A `create_text_formats` failure is logged.
+- **Result:** with a simulated `WM_DPICHANGED` 96→144 on a zoomed image, width goes 360→540 and the centre texel uv is unchanged (0.522, 0.525). It renders with a selection, and going back to 96 restores 360.
+
+### [x] IV-38 Logging nits
 - **Where:** `log_win32_error` (`{:08x}` on a negative HRESULT prints `-7ff8fff2`); release builds log at debug level.
 - **Fix:** cast to `uint32` for hex. Default release `log_level` to `info`, or compile out `LOG_DEBUG` in release with `LOG_LEVEL_MAX`.
 - **Verify:** `log 0 20 ERROR` shows `8007xxxx`-style codes.
 
-### [ ] IV-39 Hotkey labels for extended keys
+- **Done:**
+  - `log_win32_error` formats `static_cast<uint32>(hr)`, and the WM trace casts `lParam`.
+  - Release builds default to `info`. The automation mode switches to `debug` at startup (`capture_log`) so tests still see everything.
+- **Result:** before this, a `CHK_HR` failure logged `ERROR -7ff8ff85`; the same path now logs `8007007b`.
+
+### [x] IV-39 Hotkey labels for extended keys
 - **Where:** `hotkeys.cpp` `get_key_text()`: `GetKeyNameTextW((scan & 0x7f) << 16)` drops the extended bit.
 - **Fix:** set bit 24 for extended keys (Home/End/Ins/Del/arrows/PgUp/PgDn/Divide etc).
 
-### [ ] IV-40 `make_lowercase` builds `std::locale("")` on every call
+- **Done:** `MapVirtualKeyExW(..., MAPVK_VK_TO_VSC_EX)`, with bit 24 set for 0xE0-prefixed scan codes.
+- **Result:** hotkey names in the log are `Right`, `Left`, `Ctrl-Right` etc. (they were the numpad names before).
+
+### [x] IV-40 `make_lowercase` builds `std::locale("")` on every call
 - **Where:** `util.h`; called per file in `scan_folder` via `can_load_file_extension`.
 - **Fix:** use `LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, ...)` or `CharLowerBuffW`.
 - **Verify:** time the scan of a folder with ~10k files (`log` timestamps for "Scan folder" vs "images found").
 
-### [ ] IV-41 Per-view side effects on the UI thread
+- **Done:** `make_lowercase(std::wstring)` uses `LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE)`. The `std::locale` template is kept only for narrow strings.
+- **Result:** `UPPER.PNG` loads and saves as `OUT.JPG`.
+
+### [x] IV-41 Per-view side effects on the UI thread
 - **Where:** `show_image()`: `file::set_access_time` (opens the file again) and `recent_files::add` (`SHAddToRecentDocs` for every image arrowed through).
 - **Fix:** move both off the UI thread. Consider only adding to Recent for explicitly opened files, not every next/prev.
 
-### [ ] IV-42 Save dialog extension matching by substring
+- **Done:** `set_access_time` and `recent_files::add` run on the thread pool (with COM initialised for `SHAddToRecentDocs`).
+- **Recent only gets files you opened:**
+  - These count as opening a file: the command line (including one forwarded by a second instance), File > Open, the Recent menu, a pasted or dropped path, and automation `load`.
+  - These don't: arrowing through a folder, reloading after a settings change, and reopening the last file at startup.
+  - `load_image(path, explicit_open)` records the path in `recent_pending`. `show_image` adds the file to Recent only if it's that file. A later non-explicit load clears it, so arrowing away before the file arrives doesn't add it.
+  - Saving still adds the saved file, as before.
+  - `state.cache` now includes `recent` and `recent_pending`.
+- **Result** (`recent_test.py`):
+  - After `load a`, Recent has a. After arrowing to d it still has only a, but d's access time is updated.
+  - Explicitly loading the already-cached c adds c. Arrowing on to e doesn't add anything.
+
+### [x] IV-42 Save dialog extension matching by substring
 - **Where:** `dialog::save_file()`, `wcsstr(filter_specs[i].pszSpec, ext.c_str())`.
 - **Fix:** tokenise the spec on `;` and compare `*.ext` exactly. Handle an empty extension.
 
-### [ ] IV-43 Explorer tab ignores install/remove failures
+- **Done:** the filter spec is split on `;` and each `*.ext` token is compared exactly (case-insensitive). An empty extension never matches, so it falls back to PNG.
+- **Not run:** the save dialog isn't automated. Checked by reading the code.
+
+### [x] IV-43 Explorer tab ignores install/remove failures
 - **Where:** `tab_explorer.cpp` `on_command_explorer`.
 - **Fix:** check the HRESULTs and show the error text in the status line.
 
-### [ ] IV-44 No colour management; mipmaps from straight alpha in gamma space
+- **Done:** Add, Remove and Purge check their HRESULTs. On failure the status line shows "Failed: <error>" and stays until the next action. Purge only sets `settings_purged` if the settings were actually deleted.
+- **Not run:** this needs the settings dialog and registry changes. Checked by reading the code.
+
+### [x] IV-44 No colour management; mipmaps from straight alpha in gamma space
 - **Where:** `image::decode()`, `create_texture()`, `ps_texture.hlsl`.
 - **Fix:** apply the embedded ICC profile → sRGB (or display profile) via `IWICColorTransform`. Premultiply before generating mips (or generate mips manually) to avoid dark fringes on transparent images.
 - **Verify:** `load T/basic/alpha_128x64.png`, `wheel` out to ~25%, `screenshot`, and check there's no dark edge. Wide-gamut test image: manual.
 
-### [ ] IV-45 Misc dead / duplicate code
+- **Done:**
+  - **Colour management:** `convert_to_srgb()` in `decode` wraps the source in an `IWICColorTransform` to sRGB when the frame has an embedded ICC profile that doesn't describe itself as sRGB (its `desc` tag), or EXIF colour space 2 (Adobe RGB). Formats it can't take directly go through BGRA first. Failure is logged and the image is shown unconverted.
+    - It converts to sRGB, not to the display profile (noted as a TODO).
+  - **Alpha:**
+    - `image_t::has_alpha`, set in `decode` only if the pixel format supports transparency and some pixel isn't 255. Opaque images skip all of the following.
+    - `create_texture` premultiplies while uploading, in 16 MB strips.
+    - Tiles are built premultiplied, including the level 1-3 box filter.
+    - `downscale_pixels` (overview) is alpha-weighted, with straight output.
+    - `ps_texture` is `check * (1 - a) + pixel`.
+    - `img` stays straight alpha for save/copy.
+  - **CMake fix found on the way:** the source root came before the build dir in the include path, so a stale, .gitignored `shader_inc/` left by the old VS build was compiled in instead of the generated shaders. Shader edits had no effect in CMake builds until now. The build dir now comes first.
+    - The shader sources hadn't changed since January 2024, older than the stale headers, so earlier results weren't affected.
+- **Result** (`iv44.py`, new vs old build):
+  - A P3 test profile (PNG and JPEG) is within 0 of LittleCMS on in-gamut patches and has gradient p99 ≤ 7. The old build was off by p99 50; unconverted pixels would be 73 off.
+  - An sRGB-tagged PNG is untouched and isn't transformed.
+  - CMYK JPEG with RSWOP is within 3 (the old build already got this right through WIC's converter).
+  - Opaque-black / transparent-white 1 px stripes read 12.0 (want 12.0) at 0.43× (texture mips), 0.23× (overview), 0.48× (level-1 tiles) and 0.9× (level-0 tiles + GPU mips). The old build reads about 75.
+
+### [x] IV-45 Misc dead / duplicate code
 - `image_flip_*` / `image_rotate_*` stubs (`image.cpp`)
 - `select_mode_t` (unused, value 2 duplicated)
 - `SafeSet` (wouldn't compile if used)
@@ -484,12 +579,24 @@ python tools/ivctl.py launch --fresh       # add --release to test the Release b
 - `wcex.cbSize = sizeof(WNDCLASSEXA)`
 - unused `file_loader` indirection thread once IV-03/IV-24 are done
 
-### [~] IV-46 Unchecked results flagged by /analyze
+- **Done:** all removed:
+  - the image stubs, `select_mode_t`, `SafeSet`, `get_x`/`get_y`;
+  - the `util.cpp` duplicates (the `app.cpp` versions are the live ones);
+  - `cache_mutex` (`loaded_files` is UI-thread only);
+  - the `ID_ZOOM_ALL`/`ID_ZOOM_ORIGINAL` table entries;
+  - the file loader thread (`load_image` calls `start_file_loader` directly);
+  - the unused `ps_copy_texture` shader.
+
+  Also `cbSize = sizeof(WNDCLASSEXW)`.
+
+### [x] IV-46 Unchecked results flagged by /analyze
 - `file_types_handler.cpp` `check_registry_value`: `value_size` uninitialised before the size query (C6001; benign but initialise it).
 - `scanner_function`: `CoInitialize` result ignored (C6031).
 - **Verify:** `cmake -DIMAGEVIEW_CODE_ANALYSIS=ON` build is warning-free.
 
-- **Partly done:** the scanner `CoInitialize` is fixed (IV-03). `value_size` is still open.
+- **Done:** `value_size` is initialised and the buffer sized in wchars from the byte count.
+  - `/analyze` also flagged four more, all fixed: `GetKeyboardState` and `GlobalLock` results in automation commands, `GetModuleHandle` null check, and `1 << l` overflow in `tiles.cpp`.
+- **Result:** the `IMAGEVIEW_CODE_ANALYSIS=ON` build has 0 warnings.
 
 ---
 
@@ -506,4 +613,4 @@ These came up while writing the verify steps above. Also added along the way:
 - `clipboard` (list formats/sizes) and `set_clipboard_dib` (IV-05, IV-15): done outside the app with a ctypes script instead
 - ~~`drop <path>` (IV-13)~~ done (`drop <path> | drop text:<string>`)
 - ~~`focus` (IV-16)~~ done (`focus [settings]`, `focus_key <key> [shift] [ctrl]`)
-- a fault-injection flag for `create_texture` (IV-34)
+- ~~a fault-injection flag for `create_texture` (IV-34)~~ done (`fail_next_texture`)

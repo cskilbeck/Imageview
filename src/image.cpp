@@ -155,6 +155,204 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
+    // is any pixel not fully opaque?
+
+    bool any_transparency(imageview::image::image_t const &img)
+    {
+        for(uint y = 0; y < img.height; ++y) {
+            byte const *p = img.pixels + static_cast<size_t>(img.row_pitch) * y + 3;
+            for(uint x = 0; x < img.width; ++x) {
+                if(*p != 0xff) {
+                    return true;
+                }
+                p += 4;
+            }
+        }
+        return false;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // does an ICC profile describe itself as sRGB? (the 'desc' tag: v2 ascii or v4 utf-16be)
+    // converting sRGB to sRGB is a waste of time, and most profiles are sRGB
+
+    bool is_srgb_profile(std::vector<byte> const &icc)
+    {
+        auto be32 = [&](size_t o) -> uint32 {
+            return (uint32(icc[o]) << 24) | (uint32(icc[o + 1]) << 16) | (uint32(icc[o + 2]) << 8) | icc[o + 3];
+        };
+        if(icc.size() < 132) {
+            return false;
+        }
+        uint32 const count = be32(128);
+        for(uint32 i = 0; i < count && 132 + (i + 1) * 12llu <= icc.size(); ++i) {
+            size_t const e = 132 + i * 12llu;
+            if(be32(e) != 'desc') {
+                continue;
+            }
+            size_t const offset = be32(e + 4);
+            size_t const size = be32(e + 8);
+            if(offset > icc.size() || size > icc.size() - offset) {
+                return false;
+            }
+            std::string_view tag(reinterpret_cast<char const *>(icc.data() + offset), size);
+            using namespace std::string_view_literals;
+            return tag.find("sRGB"sv) != std::string_view::npos || tag.find("\0s\0R\0G\0B"sv) != std::string_view::npos;
+        }
+        return false;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // if the frame has a colour profile which isn't sRGB, wrap src in a transform to sRGB 32bppBGRA
+    // S_OK: transformed, S_FALSE: nothing to do (no profile, or it's sRGB already)
+    // TODO (chs): transform to the display's profile instead?
+
+    HRESULT convert_to_srgb(IWICImagingFactory *wic, IWICBitmapFrameDecode *frame, ComPtr<IWICBitmapSource> &src)
+    {
+        UINT count = 0;
+        if(FAILED(frame->GetColorContexts(0, null, &count)) || count == 0) {
+            return S_FALSE;
+        }
+
+        std::vector<ComPtr<IWICColorContext>> contexts(count);
+        std::vector<IWICColorContext *> raw(count);
+        for(UINT i = 0; i < count; ++i) {
+            CHK_HR(wic->CreateColorContext(&contexts[i]));
+            raw[i] = contexts[i].Get();
+        }
+        CHK_HR(frame->GetColorContexts(count, raw.data(), &count));
+
+        IWICColorContext *source = null;
+
+        for(UINT i = 0; i < count && source == null; ++i) {
+            WICColorContextType type;
+            if(FAILED(raw[i]->GetType(&type))) {
+                continue;
+            }
+            if(type == WICColorContextProfile) {
+                UINT size = 0;
+                CHK_HR(raw[i]->GetProfileBytes(0, null, &size));
+                std::vector<byte> icc(size);
+                CHK_HR(raw[i]->GetProfileBytes(size, icc.data(), &size));
+                if(is_srgb_profile(icc)) {
+                    return S_FALSE;
+                }
+                source = raw[i];
+            } else if(type == WICColorContextExifColorSpace) {
+                UINT colour_space = 0;
+                // 1 = sRGB, 2 = Adobe RGB, 0xffff = uncalibrated
+                if(SUCCEEDED(raw[i]->GetExifColorSpace(&colour_space)) && colour_space == 2) {
+                    source = raw[i];
+                }
+            }
+        }
+
+        if(source == null) {
+            return S_FALSE;
+        }
+
+        ComPtr<IWICColorContext> srgb;
+        CHK_HR(wic->CreateColorContext(&srgb));
+        CHK_HR(srgb->InitializeFromExifColorSpace(1));
+
+        ComPtr<IWICColorTransform> transform;
+        CHK_HR(wic->CreateColorTransformer(&transform));
+
+        WICPixelFormatGUID const dst_format = GUID_WICPixelFormat32bppBGRA;
+
+        if(FAILED(transform->Initialize(src.Get(), source, srgb.Get(), dst_format))) {
+
+            // it can't do every source format directly, try again from BGRA
+            ComPtr<IWICFormatConverter> converter;
+            CHK_HR(wic->CreateFormatConverter(&converter));
+            CHK_HR(converter->Initialize(src.Get(), dst_format, WICBitmapDitherTypeNone, null, 0, WICBitmapPaletteTypeCustom));
+            CHK_HR(transform->Initialize(converter.Get(), source, srgb.Get(), dst_format));
+        }
+
+        CHK_HR(transform.As(&src));
+        return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // copy resolution, and EXIF if it's JPEG to JPEG (with the orientation reset because the
+    // pixels are saved as they're shown) from the original file's bytes to a frame being encoded
+    // the ICC profile isn't copied: the decoded pixels are converted to sRGB (see decode)
+
+    HRESULT copy_metadata(IWICImagingFactory *wic,
+                          std::vector<byte> const &source_file,
+                          GUID const &container_format,
+                          IWICBitmapFrameEncode *frame)
+    {
+        if(source_file.size() > UINT32_MAX) {
+            return HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
+        }
+
+        ComPtr<IWICStream> stream;
+        CHK_HR(wic->CreateStream(&stream));
+        CHK_HR(stream->InitializeFromMemory(const_cast<byte *>(source_file.data()), static_cast<DWORD>(source_file.size())));
+
+        ComPtr<IWICBitmapDecoder> decoder;
+        CHK_HR(wic->CreateDecoderFromStream(stream.Get(), null, WICDecodeMetadataCacheOnDemand, &decoder));
+
+        ComPtr<IWICBitmapFrameDecode> source_frame;
+        CHK_HR(decoder->GetFrame(0, &source_frame));
+
+        double dpi_x = 0;
+        double dpi_y = 0;
+        if(SUCCEEDED(source_frame->GetResolution(&dpi_x, &dpi_y)) && dpi_x > 0 && dpi_y > 0) {
+            CHK_HR(frame->SetResolution(dpi_x, dpi_y));
+        }
+
+        GUID source_format;
+        CHK_HR(decoder->GetContainerFormat(&source_format));
+
+        if(source_format != GUID_ContainerFormatJpeg || container_format != GUID_ContainerFormatJpeg) {
+            return S_OK;
+        }
+
+        ComPtr<IWICMetadataQueryReader> reader;
+        CHK_HR(source_frame->GetMetadataQueryReader(&reader));
+
+        PROPVARIANT app1;
+        PropVariantInit(&app1);
+        if(FAILED(reader->GetMetadataByName(L"/app1", &app1))) {
+            return S_OK;    // no EXIF
+        }
+
+        ComPtr<IWICMetadataQueryReader> app1_reader;
+        if(app1.vt == VT_UNKNOWN && app1.punkVal != null) {
+            (void)app1.punkVal->QueryInterface(IID_PPV_ARGS(&app1_reader));
+        }
+        (void)PropVariantClear(&app1);
+
+        if(app1_reader.Get() == null) {
+            return S_OK;
+        }
+
+        ComPtr<IWICComponentFactory> component_factory;
+        CHK_HR(wic->QueryInterface(IID_PPV_ARGS(&component_factory)));
+
+        ComPtr<IWICMetadataQueryWriter> app1_writer;
+        CHK_HR(component_factory->CreateQueryWriterFromReader(app1_reader.Get(), null, &app1_writer));
+
+        ComPtr<IWICMetadataQueryWriter> writer;
+        CHK_HR(frame->GetMetadataQueryWriter(&writer));
+
+        PROPVARIANT value;
+        PropVariantInit(&value);
+        value.vt = VT_UNKNOWN;
+        value.punkVal = app1_writer.Get();
+        CHK_HR(writer->SetMetadataByName(L"/app1", &value));
+
+        PROPVARIANT orientation;
+        PropVariantInit(&orientation);
+        orientation.vt = VT_UI2;
+        orientation.uiVal = PHOTO_ORIENTATION_NORMAL;
+        (void)writer->SetMetadataByName(L"/app1/ifd/{ushort=274}", &orientation);
+
+        return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
     // a WIC bitmap source which serves a pixel_mapping of an image_t (flipped/rotated/cropped)
     // without copying it, so the encoders can pull pixels from it in strips
 
@@ -535,9 +733,22 @@ namespace imageview::image
                 }
                 byte const *row = src.pixels + static_cast<size_t>(src.row_pitch) * y;
                 float *a = acc.data();
-                size_t const n = src.width * 4llu;
-                for(size_t i = 0; i < n; ++i) {
-                    a[i] += wy * row[i];
+                if(!src.has_alpha) {
+                    size_t const n = src.width * 4llu;
+                    for(size_t i = 0; i < n; ++i) {
+                        a[i] += wy * row[i];
+                    }
+                } else {
+                    // colour weighted by alpha
+                    for(uint x = 0; x < src.width; ++x) {
+                        float const wa = wy * row[3];
+                        a[0] += wa * row[0];
+                        a[1] += wa * row[1];
+                        a[2] += wa * row[2];
+                        a[3] += wy * row[3];
+                        a += 4;
+                        row += 4;
+                    }
                 }
                 total_y += wy;
             }
@@ -564,6 +775,15 @@ namespace imageview::image
                     total_x += wx;
                 }
                 float scale = 1.0f / std::max(total_x * total_y, 1e-9f);
+                if(src.has_alpha) {
+                    // back to straight: divide the weighted colour by the total alpha
+                    float const colour_scale = sum[3] > 0 ? 1.0f / sum[3] : 0.0f;
+                    for(int c = 0; c < 3; ++c) {
+                        *out++ = static_cast<byte>(std::clamp(sum[c] * colour_scale + 0.5f, 0.0f, 255.0f));
+                    }
+                    *out++ = static_cast<byte>(std::clamp(sum[3] * scale + 0.5f, 0.0f, 255.0f));
+                    continue;
+                }
                 for(int c = 0; c < 4; ++c) {
                     *out++ = static_cast<byte>(std::clamp(sum[c] * scale + 0.5f, 0.0f, 255.0f));
                 }
@@ -596,6 +816,7 @@ namespace imageview::image
         image_t o{};
         o.width = s.cx;
         o.height = s.cy;
+        o.has_alpha = img.has_alpha;
         CHK_HR(downscale_pixels(img, o.width, o.height, file->overview_pixels, o.row_pitch));
         o.pixels = file->overview_pixels.data();
         file->overview = o;
@@ -779,8 +1000,6 @@ namespace imageview::image
             return E_NOINTERFACE;
         }
 
-        // NOTE: no colour management yet (see docs/audit-items.md IV-44)
-
         // get frame decoder
 
         ComPtr<IWICStream> stream;
@@ -842,6 +1061,19 @@ namespace imageview::image
         ComPtr<IWICBitmapSource> bmp_src;
         CHK_HR(frame.As(&bmp_src));
 
+        // can it have transparency at all? if not, don't bother looking
+        bool might_have_alpha = true;
+        {
+            WICPixelFormatGUID frame_format;
+            ComPtr<IWICComponentInfo> info;
+            ComPtr<IWICPixelFormatInfo2> format_info;
+            BOOL transparency = TRUE;
+            if(SUCCEEDED(frame->GetPixelFormat(&frame_format)) && SUCCEEDED(wic->CreateComponentInfo(frame_format, &info)) &&
+               SUCCEEDED(info.As(&format_info)) && SUCCEEDED(format_info->SupportsTransparency(&transparency))) {
+                might_have_alpha = transparency != FALSE;
+            }
+        }
+
         // 1. rescale if the decoded image would be too big to keep in memory
 
         uint w, h;
@@ -873,7 +1105,18 @@ namespace imageview::image
             bmp_src.Attach(scaler.Detach());
         }
 
-        // 2. convert pixel format if necessary
+        // 2. colour management: embedded profile to sRGB (best effort, else as-is)
+
+        {
+            HRESULT hr = convert_to_srgb(wic, frame.Get(), bmp_src);
+            if(FAILED(hr)) {
+                LOG_WARN(L"Colour profile of {} not applied: {}", file->filename, windows_error_message(hr));
+            } else if(hr == S_OK) {
+                LOG_DEBUG(L"Colour profile of {} applied", file->filename);
+            }
+        }
+
+        // 3. convert pixel format if necessary
 
         // Force 32 bpp BGRA dest format
         WICPixelFormatGUID dst_format = GUID_WICPixelFormat32bppBGRA;
@@ -946,8 +1189,9 @@ namespace imageview::image
         file->img.height = h;
         file->img.row_pitch = static_cast<uint>(t_row_pitch);
         file->img.pixels = file->pixels.data();
+        file->img.has_alpha = might_have_alpha && any_transparency(file->img);
 
-        // 3. apply exif orientation if necessary (done here rather than with a WIC flip rotator,
+        // 4. apply exif orientation if necessary (done here rather than with a WIC flip rotator,
         // which is per-pixel slow without buffering and can't do more than 4GB)
 
         if(apply_exif) {
@@ -1026,28 +1270,17 @@ namespace imageview::image
     // format converter if the encoder wants a different format, in strips (one WriteSource
     // would ask for the whole image in one CopyPixels, which can't be more than 4GB)
 
-    HRESULT save(std::wstring const &filename, image_t const &src, pixel_mapping const &m)
+    HRESULT encode_file(std::wstring const &filename,
+                        GUID const &container_format,
+                        image_t const &src,
+                        pixel_mapping const &m,
+                        std::vector<byte> const *source_file)
     {
         auto wic = get_wic();
 
         if(wic == null) {
             return E_NOINTERFACE;
         }
-
-        if(src.pixels == null || !mapping_in_bounds(m, src.width, src.height)) {
-            return E_INVALIDARG;
-        }
-
-        std::wstring extension;
-        CHK_HR(file::get_extension(filename, extension));
-        extension = make_lowercase(extension);
-
-        auto f = save_filetypes.container_formats.find(extension);
-        if(f == save_filetypes.container_formats.end()) {
-            return WEB_E_UNSUPPORTED_FORMAT;    // unknown format
-        }
-
-        GUID const &container_format = f->second;
 
         ComPtr<IWICBitmapSource> bmp_src;
         bmp_src.Attach(new(std::nothrow) mapped_source(src, m));
@@ -1069,6 +1302,14 @@ namespace imageview::image
         CHK_HR(frame->Initialize(NULL));
 
         CHK_HR(frame->SetSize(m.width, m.height));
+
+        // best effort: copy resolution and (JPEG to JPEG) EXIF from the original file
+        if(source_file != null && !source_file->empty()) {
+            HRESULT hr = copy_metadata(wic, *source_file, container_format, frame.Get());
+            if(FAILED(hr)) {
+                LOG_INFO(L"Metadata not copied to {}: {}", filename, windows_error_message(hr));
+            }
+        }
 
         WICPixelFormatGUID pixel_format = GUID_WICPixelFormat32bppBGRA;
 
@@ -1104,6 +1345,55 @@ namespace imageview::image
         CHK_HR(encoder->Commit());
 
         return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // write to a temp file next to the target then swap it in, so a failed or interrupted
+    // save doesn't destroy the original
+
+    HRESULT save(std::wstring const &filename,
+                 image_t const &src,
+                 pixel_mapping const &m,
+                 std::vector<byte> const *source_file)
+    {
+        if(src.pixels == null || !mapping_in_bounds(m, src.width, src.height)) {
+            return E_INVALIDARG;
+        }
+
+        std::wstring extension;
+        CHK_HR(file::get_extension(filename, extension));
+        extension = make_lowercase(extension);
+
+        auto f = save_filetypes.container_formats.find(extension);
+        if(f == save_filetypes.container_formats.end()) {
+            return WEB_E_UNSUPPORTED_FORMAT;    // unknown format
+        }
+
+        std::wstring temp_name = std::format(L"{}.{:x}.imageview-tmp", filename, GetTickCount64());
+
+        HRESULT hr = encode_file(temp_name, f->second, src, m, source_file);
+
+        if(SUCCEEDED(hr)) {
+            if(GetFileAttributesW(filename.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                // keeps the original's attributes, ACL, creation time etc
+                if(!ReplaceFileW(filename.c_str(),
+                                 temp_name.c_str(),
+                                 null,
+                                 REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS,
+                                 null,
+                                 null)) {
+                    hr = HRESULT_FROM_WIN32(GetLastError());
+                    LOG_ERROR(L"ReplaceFile {} failed: {}", filename, windows_error_message(hr));
+                }
+            } else if(!MoveFileExW(temp_name.c_str(), filename.c_str(), MOVEFILE_WRITE_THROUGH)) {
+                hr = HRESULT_FROM_WIN32(GetLastError());
+            }
+        }
+
+        if(FAILED(hr)) {
+            DeleteFileW(temp_name.c_str());
+        }
+        return hr;
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -1180,11 +1470,20 @@ namespace imageview::image
 
         D3D11_SUBRESOURCE_DATA *id = &initData;
 
+        // the texture is premultiplied (see ps_texture.hlsl), so transparent images are uploaded
+        // through a premultiplying strip buffer
+        bool const premultiplied_upload = src->has_alpha;
+
+        desc.MipLevels = 1;
+        SRVDesc.Texture2D.MipLevels = 1;
+
         if(autogen) {
             desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
             desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
             desc.MipLevels = 0u;
             SRVDesc.Texture2D.MipLevels = (uint)-1;
+        }
+        if(autogen || premultiplied_upload) {
             id = null;
         }
 
@@ -1194,8 +1493,34 @@ namespace imageview::image
         ComPtr<ID3D11ShaderResourceView> texture_view;
         CHK_HR(d3d_device->CreateShaderResourceView(tex.Get(), &SRVDesc, &texture_view));
 
-        if(autogen) {
+        if(premultiplied_upload) {
+            uint const pitch = src->width * 4;
+            uint const strip_rows = std::max(1u, (16u << 20) / pitch);
+            std::vector<byte> strip;
+            CHK_HR(resize_buffer(strip, static_cast<uint64>(pitch) * std::min(strip_rows, src->height)));
+            for(uint y = 0; y < src->height; y += strip_rows) {
+                uint const rows = std::min(strip_rows, src->height - y);
+                for(uint r = 0; r < rows; ++r) {
+                    byte const *s = src->pixels + static_cast<size_t>(src->row_pitch) * (y + r);
+                    byte *d = strip.data() + static_cast<size_t>(pitch) * r;
+                    for(uint x = 0; x < src->width; ++x) {
+                        uint const a = s[3];
+                        d[0] = premultiply(s[0], a);
+                        d[1] = premultiply(s[1], a);
+                        d[2] = premultiply(s[2], a);
+                        d[3] = static_cast<byte>(a);
+                        s += 4;
+                        d += 4;
+                    }
+                }
+                D3D11_BOX box{ 0, y, 0, src->width, y + rows, 1 };
+                d3d_context->UpdateSubresource(tex.Get(), 0, &box, strip.data(), pitch, 0);
+            }
+        } else if(autogen) {
             d3d_context->UpdateSubresource(tex.Get(), 0, null, src->pixels, src->row_pitch, 0);
+        }
+
+        if(autogen) {
             d3d_context->GenerateMips(texture_view.Get());
         }
 
@@ -1214,34 +1539,6 @@ namespace imageview::image
         auto found = load_filetypes.container_formats.find(ext);
         is_supported = found != load_filetypes.container_formats.end();
 
-        return S_OK;
-    }
-
-    //////////////////////////////////////////////////////////////////////
-
-    HRESULT image_flip_horizontal(image_t &image)
-    {
-        return S_OK;
-    }
-
-    //////////////////////////////////////////////////////////////////////
-
-    HRESULT image_flip_vertical(image_t &image)
-    {
-        return S_OK;
-    }
-
-    //////////////////////////////////////////////////////////////////////
-
-    HRESULT image_rotate_clockwise(image_t &image)
-    {
-        return S_OK;
-    }
-
-    //////////////////////////////////////////////////////////////////////
-
-    HRESULT image_rotate_counter_clockwise(image_t &image)
-    {
         return S_OK;
     }
 }

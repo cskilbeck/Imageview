@@ -32,13 +32,15 @@
 #define SLOW_THINGS_DOWN 0
 
 //////////////////////////////////////////////////////////////////////
-// Set USE_DIRECTOMPOSITION to 1 to use DirectComposition
+// USE_DIRECTCOMPOSITION = 1 to use DirectComposition (cmake -DIMAGEVIEW_DIRECTCOMPOSITION=ON)
 // This makes Windows 8 the required OS version
 //
 // We _could_ check OS version and load the DirectComposition stuff
 // dynamically but nah
 
-#define USE_DIRECTOMPOSITION 0
+#if !defined(USE_DIRECTCOMPOSITION)
+#define USE_DIRECTCOMPOSITION 0
+#endif
 
 //////////////////////////////////////////////////////////////////////
 
@@ -86,6 +88,7 @@
 #include <strsafe.h>
 #include <shobjidl_core.h>
 #include <wincodec.h>
+#include <wincodecsdk.h>
 #include <propkey.h>
 #include <pathcch.h>
 #include <psapi.h>

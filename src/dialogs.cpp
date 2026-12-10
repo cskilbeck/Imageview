@@ -97,10 +97,27 @@ namespace imageview::dialog
             CHK_HR(file::get_extension(filename, ext));
             ext = make_lowercase(ext);
 
+            // specs look like "*.jpeg;*.jpe;*.jpg": compare whole tokens (".jp" mustn't match JPEG)
+            auto spec_has_extension = [&ext](wchar const *spec) {
+                std::wstring_view rest(spec);
+                while(!rest.empty()) {
+                    size_t semi = rest.find(L';');
+                    std::wstring_view token = rest.substr(0, semi);
+                    rest = (semi == std::wstring_view::npos) ? std::wstring_view{} : rest.substr(semi + 1);
+                    if(token.starts_with(L'*')) {
+                        token.remove_prefix(1);
+                    }
+                    if(token.size() == ext.size() && _wcsnicmp(token.data(), ext.c_str(), ext.size()) == 0) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
             bool matched_encoder = false;
             for(uint i = 0; i < num_filter_specs; ++i) {
 
-                if(wcsstr(filter_specs[i].pszSpec, ext.c_str()) != null) {
+                if(!ext.empty() && spec_has_extension(filter_specs[i].pszSpec)) {
                     default_index = i + 1;
                     matched_encoder = true;
                     break;

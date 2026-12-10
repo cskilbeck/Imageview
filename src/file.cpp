@@ -475,12 +475,38 @@ namespace imageview::file
 
     HRESULT paths_are_different(std::wstring const &a, std::wstring const &b, bool &differ)
     {
+        // an empty path (e.g. no current folder yet) is only the same as another empty one
+        if(a.empty() || b.empty()) {
+            differ = a.empty() != b.empty();
+            return S_OK;
+        }
+
+        // full paths first: relative paths, forward slashes
+        auto full_path = [](std::wstring const &path, std::wstring &full) -> HRESULT {
+            DWORD len = GetFullPathNameW(path.c_str(), 0, null, null);
+            if(len == 0) {
+                return HRESULT_FROM_WIN32(GetLastError());
+            }
+            full.resize(len);
+            len = GetFullPathNameW(path.c_str(), len, full.data(), null);
+            if(len == 0) {
+                return HRESULT_FROM_WIN32(GetLastError());
+            }
+            full.resize(len);
+            return S_OK;
+        };
+
+        std::wstring fa;
+        std::wstring fb;
+        CHK_HR(full_path(a, fa));
+        CHK_HR(full_path(b, fb));
+
         PWSTR pa;
-        CHK_HR(PathAllocCanonicalize(a.c_str(), PATHCCH_ALLOW_LONG_PATHS, &pa));
+        CHK_HR(PathAllocCanonicalize(fa.c_str(), PATHCCH_ALLOW_LONG_PATHS, &pa));
         DEFER(LocalFree(pa));
 
         PWSTR pb;
-        CHK_HR(PathAllocCanonicalize(b.c_str(), PATHCCH_ALLOW_LONG_PATHS, &pb));
+        CHK_HR(PathAllocCanonicalize(fb.c_str(), PATHCCH_ALLOW_LONG_PATHS, &pb));
         DEFER(LocalFree(pb));
 
         size_t la = wcslen(pa);

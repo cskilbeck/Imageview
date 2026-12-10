@@ -8,7 +8,11 @@
 
 namespace imageview::logger
 {
+#if defined(_DEBUG)
     level log_level = level::debug;
+#else
+    level log_level = level::info;
+#endif
 #if defined(_DEBUG)
     bool log_to_stdout{ true };
 #else

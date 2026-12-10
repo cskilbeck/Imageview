@@ -46,6 +46,7 @@ namespace imageview::file
     {
         std::wstring path;
         std::vector<info> files;
+        HRESULT hr{ S_OK };    // failed scans are reported too (with no files)
     };
 
     HRESULT scan_folder(std::wstring const &path,
