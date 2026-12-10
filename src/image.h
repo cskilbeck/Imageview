@@ -101,7 +101,9 @@ namespace imageview::image
 
     HRESULT decode(image_file *file);
 
-    HRESULT copy_pixels_as_png(byte const *pixels, uint w, uint h);
+    // encode 32bpp BGRA pixels as a PNG in a GMEM_MOVEABLE HGLOBAL (e.g. for the clipboard)
+    // caller owns *result
+    HRESULT encode_png_to_hglobal(byte const *pixels, uint w, uint h, HGLOBAL *result);
 
     HRESULT save(std::wstring const &filename,
                  byte const *bytes,

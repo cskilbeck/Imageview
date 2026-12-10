@@ -422,6 +422,30 @@ namespace
     // which frame rendering
     int frame_count{ 0 };
 
+    // render on demand: any message to the main window sets this, drawing a frame clears it
+    // (things which animate are covered by is_animating())
+    bool redraw_requested{ true };
+
+    // last Present() said the window can't be seen (minimized, covered, screen locked)
+    bool present_occluded{ false };
+
+    // the next frame follows an idle period, so don't use the elapsed time for animation
+    bool timer_resync{ false };
+
+    // window has been shown after startup (it's hidden until the first image arrives)
+    bool initial_show_done{ false };
+
+    // the graphics device was lost and couldn't be recreated yet, keep trying
+    bool device_retry_pending{ false };
+
+#if IMAGEVIEW_AUTOMATION
+    // automation: make the next Present() report DXGI_ERROR_DEVICE_REMOVED
+    bool simulate_device_lost{ false };
+
+    // automation: count of each message received by WndProc (see 'message_stats')
+    std::map<UINT, uint64> message_counts;
+#endif
+
     // 10 recent files
     std::vector<std::wstring> recent_files_list;
 
@@ -1135,6 +1159,10 @@ namespace
 
     HRESULT copy_selection_to_texture(ID3D11Texture2D **texture)
     {
+        if(d3d_device.Get() == null) {
+            return E_NOT_VALID_STATE;
+        }
+
         vec2 t = vec2(sub_point(POINT{ texture_width, texture_height }, { 1, 1 }));
 
         vec2 tl{ 0, 0 };
@@ -1318,6 +1346,114 @@ namespace
     //////////////////////////////////////////////////////////////////////
     // copy the current selection into clipboard as a DIBV5
 
+    //////////////////////////////////////////////////////////////////////
+    // the clipboard PNG is slow to encode for big images, so it's encoded in the
+    // background and supplied with delayed rendering (WM_RENDERFORMAT)
+    // so it can only ever end up on the clipboard alongside the DIBs it was copied with
+
+    struct clipboard_png_t
+    {
+        HANDLE done_event{ CreateEventW(null, TRUE, FALSE, null) };
+        HGLOBAL data{ null };    // owned by us until it's handed to the clipboard
+        HRESULT hr{ E_PENDING };
+
+        clipboard_png_t() = default;
+        clipboard_png_t(clipboard_png_t const &) = delete;
+        clipboard_png_t &operator=(clipboard_png_t const &) = delete;
+
+        ~clipboard_png_t()
+        {
+            if(data != null) {
+                GlobalFree(data);
+            }
+            if(done_event != null) {
+                CloseHandle(done_event);
+            }
+        }
+    };
+
+    // the PNG we've promised to the clipboard, null if we don't own the clipboard
+    std::shared_ptr<clipboard_png_t> clipboard_png;
+
+    //////////////////////////////////////////////////////////////////////
+
+    UINT png_clipboard_format()
+    {
+        static UINT const cf_png = RegisterClipboardFormatW(L"PNG");
+        return cf_png;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // the clipboard is shared, another app (e.g. a clipboard manager) may have it open briefly
+
+    HRESULT open_clipboard(HWND owner)
+    {
+        for(int retry = 0; retry < 20; ++retry) {
+            if(OpenClipboard(owner)) {
+                return S_OK;
+            }
+            Sleep(5);
+        }
+        DWORD err = GetLastError();
+        return err != 0 ? HRESULT_FROM_WIN32(err) : HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // WM_RENDERFORMAT: someone wants the PNG, wait for the encoder if necessary
+
+    void render_clipboard_png()
+    {
+        if(clipboard_png == null) {
+            return;
+        }
+        auto job = clipboard_png;
+
+        if(WaitForSingleObject(job->done_event, 30000) != WAIT_OBJECT_0) {
+            LOG_ERROR(L"Timed out encoding PNG for clipboard");
+            return;
+        }
+        if(FAILED(job->hr) || job->data == null) {
+            LOG_ERROR(L"Can't encode PNG for clipboard: {}", windows_error_message(job->hr));
+            return;
+        }
+        if(SetClipboardData(png_clipboard_format(), job->data) != null) {
+            job->data = null;    // the clipboard owns it now
+        } else {
+            LOG_ERROR(L"SetClipboardData(PNG) failed: {}", windows_error_message(GetLastError()));
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // frees an HGLOBAL unless ownership was given away
+
+    struct hglobal_t
+    {
+        HGLOBAL h{ null };
+
+        explicit hglobal_t(SIZE_T size) : h(GlobalAlloc(GMEM_MOVEABLE, size))
+        {
+        }
+
+        hglobal_t(hglobal_t const &) = delete;
+        hglobal_t &operator=(hglobal_t const &) = delete;
+
+        ~hglobal_t()
+        {
+            if(h != null) {
+                GlobalFree(h);
+            }
+        }
+
+        HGLOBAL release()
+        {
+            HGLOBAL r = h;
+            h = null;
+            return r;
+        }
+    };
+
+    //////////////////////////////////////////////////////////////////////
+
     HRESULT copy_selection()
     {
         ComPtr<ID3D11Texture2D> tex;
@@ -1345,11 +1481,11 @@ namespace
         // create CF_DIBV5 clipformat
 
         size_t dibv5_buffer_size = sizeof(BITMAPV5HEADER) + pixel_buffer_size;
-        HANDLE dibv5_data = GlobalAlloc(GHND | GMEM_SHARE, dibv5_buffer_size);
-        if(dibv5_data == null) {
-            return HRESULT_FROM_WIN32(ERROR_OUTOFMEMORY);
+        hglobal_t dibv5_data(dibv5_buffer_size);
+        if(dibv5_data.h == null) {
+            return E_OUTOFMEMORY;
         }
-        byte *dibv5_buffer = reinterpret_cast<byte *>(GlobalLock(dibv5_data));
+        byte *dibv5_buffer = reinterpret_cast<byte *>(GlobalLock(dibv5_data.h));
         if(dibv5_buffer == null) {
             return HRESULT_FROM_WIN32(GetLastError());
         }
@@ -1393,13 +1529,11 @@ namespace
             row += w * 4llu;
         }
 
-        // encoding a PNG into the clipboard take ages for big images
-        // so do it in a separate thread to avoid an even more massive stall
-        // copy pixels while dibv5_data is still locked and owned by us
+        // the PNG encoder gets its own copy of the pixels
         auto pixels_copy = std::make_shared<byte[]>(pixel_buffer_size);
         memcpy(pixels_copy.get(), pixels, pixel_buffer_size);
 
-        GlobalUnlock(dibv5_data);
+        GlobalUnlock(dibv5_data.h);
 
         // create CF_DIB clipformat
 
@@ -1407,11 +1541,11 @@ namespace
         int dib_img_size = stride * h;
 
         size_t dib_buffer_size = sizeof(BITMAPINFOHEADER) + dib_img_size;
-        HANDLE dib_data = GlobalAlloc(GHND | GMEM_SHARE, dib_buffer_size);
-        if(dib_data == null) {
-            return HRESULT_FROM_WIN32(ERROR_OUTOFMEMORY);
+        hglobal_t dib_data(dib_buffer_size);
+        if(dib_data.h == null) {
+            return E_OUTOFMEMORY;
         }
-        byte *dib_buffer = reinterpret_cast<byte *>(GlobalLock(dib_data));
+        byte *dib_buffer = reinterpret_cast<byte *>(GlobalLock(dib_data.h));
         if(dib_buffer == null) {
             return HRESULT_FROM_WIN32(GetLastError());
         }
@@ -1447,35 +1581,55 @@ namespace
             dib_row += stride;
         }
 
-        GlobalUnlock(dib_data);
+        GlobalUnlock(dib_data.h);
 
-        // stang them into the clipboard
+        // start encoding the PNG in the background (it's slow for big images)
 
-        {
-            CHK_BOOL(OpenClipboard(null));
-            DEFER(CloseClipboard());
-
-            CHK_BOOL(EmptyClipboard());
-
-            CHK_BOOL(SetClipboardData(CF_DIBV5, dibv5_data));
-            CHK_BOOL(SetClipboardData(CF_DIB, dib_data));
+        auto png_job = std::make_shared<clipboard_png_t>();
+        if(png_job->done_event == null) {
+            return HRESULT_FROM_WIN32(GetLastError());
         }
 
-        std::thread(
-            [](std::shared_ptr<byte[]> pixels_buffer, int w, int h) {
+        CHK_HR(thread_pool.create_thread(
+            [](std::shared_ptr<clipboard_png_t> job, std::shared_ptr<byte[]> pixels_buffer, int pw, int ph) {
+                LOG_CONTEXT("clipboard_png");
 
-                (void)CoInitializeEx(null, COINIT_APARTMENTTHREADED);
-                DEFER(CoUninitialize());
+                HRESULT com_hr = CoInitializeEx(null, COINIT_APARTMENTTHREADED);
 
-                // returning an error does nothing here but at least it can be logged
-                CHK_HR(image::copy_pixels_as_png(pixels_buffer.get(), w, h));
-                return S_OK;
+                job->hr = image::encode_png_to_hglobal(
+                    pixels_buffer.get(), static_cast<uint>(pw), static_cast<uint>(ph), &job->data);
 
+                if(SUCCEEDED(com_hr)) {
+                    CoUninitialize();
+                }
+                SetEvent(job->done_event);
             },
+            png_job,
             pixels_copy,
             w,
-            h)
-            .detach();
+            h));
+
+        // put the DIBs on the clipboard and promise a PNG, all in one go
+        // we must be the clipboard owner (window) to get WM_RENDERFORMAT
+
+        {
+            CHK_HR(open_clipboard(window));
+            DEFER(CloseClipboard());
+
+            // if we owned the clipboard, this sends us WM_DESTROYCLIPBOARD (clears clipboard_png)
+            CHK_BOOL(EmptyClipboard());
+
+            CHK_BOOL(SetClipboardData(CF_DIBV5, dibv5_data.h));
+            dibv5_data.release();
+
+            CHK_BOOL(SetClipboardData(CF_DIB, dib_data.h));
+            dib_data.release();
+
+            // delayed rendering
+            SetClipboardData(png_clipboard_format(), null);
+
+            clipboard_png = png_job;
+        }
 
         // TODO (chs): localize 'x'
         set_message(std::format(L"{} {}x{}", localize(IDS_COPIED), w, h), 3);
@@ -1852,6 +2006,123 @@ namespace
     // create the d3d device
     // it's ok to do this before we know how big to make the rendertarget_view
 
+    HRESULT create_device();
+    HRESULT create_resources();
+
+    //////////////////////////////////////////////////////////////////////
+
+    bool is_device_lost(HRESULT hr)
+    {
+        return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG ||
+               hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR || hr == D2DERR_RECREATE_TARGET;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // release everything which belongs to the d3d device
+
+    void release_device_resources()
+    {
+        if(d3d_context.Get() != null) {
+            d3d_context->ClearState();
+            d3d_context->Flush();
+        }
+
+        image_texture_view.Reset();
+        image_texture.Reset();
+
+        text_fg_brush.Reset();
+        text_outline_brush.Reset();
+        text_bg_brush.Reset();
+        d2d_render_target.Reset();
+
+        rendertarget_view.Reset();
+        blend_state.Reset();
+
+#if USE_DIRECTCOMPOSITION
+        directcomposition_visual.Reset();
+        directcomposition_target.Reset();
+        directcomposition_device.Reset();
+#endif
+        swap_chain.Reset();
+
+        main_shader.Reset();
+        texture_shader.Reset();
+        solid_shader.Reset();
+        stripe_shader.Reset();
+        copy_texture_shader.Reset();
+        vertex_shader.Reset();
+        sampler_state.Reset();
+        constant_buffer.Reset();
+        rasterizer_state.Reset();
+
+#if defined(_DEBUG)
+        d3d_debug.Reset();
+#endif
+        d3d_context.Reset();
+        d3d_device.Reset();
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // recreate the image texture for the current file (no side effects, unlike show_image)
+
+    HRESULT recreate_image_texture()
+    {
+        if(current_file == null || FAILED(current_file->hresult) || current_file->img.pixels == null) {
+            return S_OK;
+        }
+        ComPtr<ID3D11Texture2D> new_texture;
+        ComPtr<ID3D11ShaderResourceView> new_srv;
+        CHK_HR(create_texture(d3d_device.Get(), d3d_context.Get(), &new_texture, &new_srv, current_file->img));
+        image_texture = new_texture;
+        image_texture_view = new_srv;
+        D3D_SET_NAME(image_texture);
+        D3D_SET_NAME(image_texture_view);
+        return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // device removed/reset (driver update, TDR, GPU unplugged...): rebuild everything
+    // if it can't be rebuilt right now, render() keeps retrying - not fatal
+
+    HRESULT recover_from_device_lost(HRESULT reason)
+    {
+        HRESULT removed_reason = d3d_device.Get() != null ? d3d_device->GetDeviceRemovedReason() : S_OK;
+
+        if(!device_retry_pending) {
+            LOG_ERROR(L"Graphics device lost: {} (removed reason {:08X})",
+                      windows_error_message(reason),
+                      static_cast<uint32>(removed_reason));
+        }
+
+        release_device_resources();
+        present_occluded = false;
+
+        HRESULT hr = create_device();
+        if(SUCCEEDED(hr)) {
+            hr = create_resources();
+        }
+        if(SUCCEEDED(hr)) {
+            hr = recreate_image_texture();
+        }
+        if(FAILED(hr)) {
+            if(!device_retry_pending) {
+                LOG_ERROR(L"Can't recreate graphics device yet ({}), will retry", windows_error_message(hr));
+            }
+            release_device_resources();
+            device_retry_pending = true;
+            return S_OK;
+        }
+
+        if(device_retry_pending) {
+            LOG_INFO(L"Graphics device recreated");
+        }
+        device_retry_pending = false;
+        LOG_INFO(L"Recovered from device lost");
+        return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
     HRESULT create_device()
     {
         LOG_DEBUG(L"CREATE DEVICE: {}x{}", window_width, window_height);
@@ -1971,7 +2242,7 @@ namespace
         LOG_DEBUG(L"CREATE RESOURCES: {}x{}", window_width, window_height);
 
         if(d3d_device.Get() == null) {
-            create_device();
+            CHK_HR(create_device());
         }
 
         ID3D11RenderTargetView *nullViews[] = { null };
@@ -2000,11 +2271,12 @@ namespace
 
             HRESULT hr = swap_chain->ResizeBuffers(backBufferCount, client_width, client_height, format, swap_flags);
 
-            if(hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            if(is_device_lost(hr)) {
 
-                CHK_HR(create_device());
-                swap_chain.Reset();
+                // recreates everything including the swap chain (so no recursion back here)
+                return recover_from_device_lost(hr);
             }
+            CHK_HR(hr);
         }
 
         if(swap_chain.Get() == null) {
@@ -2178,11 +2450,12 @@ namespace
     {
         LOG_CONTEXT("folder_scan");
 
+        // we own folder_path (see load_image)
+        std::unique_ptr<wchar const[]> owned_path(folder_path);
+
         std::wstring path;
 
-        CHK_HR(file::get_path(folder_path, path));
-
-        delete[] folder_path;
+        CHK_HR(file::get_path(owned_path.get(), path));
 
         LOG_INFO(L"Scan folder {}", path);
 
@@ -2201,20 +2474,43 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
+    // wait for a batch of posted thread messages (or quit_event)
+    // returns false if quit_event is set
+    // MWMO_INPUTAVAILABLE matters: without it, messages which were already in the queue
+    // when we last looked don't wake us, so the 2nd of 2 quickly posted messages got stranded
+
+    bool get_thread_messages(std::vector<MSG> &messages)
+    {
+        messages.clear();
+        while(messages.empty()) {
+            DWORD r = MsgWaitForMultipleObjectsEx(1, &quit_event, INFINITE, QS_POSTMESSAGE, MWMO_INPUTAVAILABLE);
+            if(r == WAIT_OBJECT_0) {
+                return false;
+            }
+            if(r == WAIT_FAILED) {
+                LOG_ERROR(L"MsgWaitForMultipleObjectsEx failed: {}", windows_error_message(GetLastError()));
+                return false;
+            }
+            MSG msg;
+            while(PeekMessageW(&msg, null, 0, 0, PM_REMOVE)) {
+                messages.push_back(msg);
+            }
+        }
+        return true;
+    }
+
+    //////////////////////////////////////////////////////////////////////
     // file_loader_thread waits for file load requests and kicks off
     // threads for each one
 
     void file_loader_function()
     {
-        MSG msg;
+        std::vector<MSG> messages;
 
-        // respond to requests from main thread, quit if quit_event gets set
-        while(MsgWaitForMultipleObjects(1, &quit_event, false, INFINITE, QS_POSTMESSAGE) != WAIT_OBJECT_0) {
-            if(PeekMessage(&msg, null, 0, 0, PM_REMOVE) != 0) {
-                switch(msg.message) {
-                case WM_LOAD_FILE:
+        while(get_thread_messages(messages)) {
+            for(auto const &msg : messages) {
+                if(msg.message == WM_LOAD_FILE) {
                     start_file_loader(reinterpret_cast<image::image_file *>(msg.lParam));
-                    break;
                 }
             }
         }
@@ -2229,28 +2525,37 @@ namespace
     {
         LOG_CONTEXT("folder_scan");
 
-        CoInitialize(null);
+        HRESULT com_hr = CoInitializeEx(null, COINIT_APARTMENTTHREADED);
+        if(FAILED(com_hr)) {
+            LOG_ERROR(L"CoInitializeEx failed: {}", windows_error_message(com_hr));
+        }
 
-        bool quit = false;
-        MSG msg;
+        std::vector<MSG> messages;
 
-        // respond to requests from main thread
-        while(!quit) {
-            switch(MsgWaitForMultipleObjects(1, &quit_event, false, INFINITE, QS_POSTMESSAGE | QS_ALLPOSTMESSAGE)) {
-            case WAIT_OBJECT_0:
-                quit = true;
-                break;
-            case WAIT_OBJECT_0 + 1:
-                if(GetMessage(&msg, null, 0, 0) != 0) {
-                    switch(msg.message) {
+        while(get_thread_messages(messages)) {
 
-                    case WM_SCAN_FOLDER:
-                        do_folder_scan(reinterpret_cast<wchar const *>(msg.lParam));
-                        break;
-                    }
-                    break;
+            // only the most recent request matters, the main thread ignores results
+            // for any folder other than the current one
+            wchar const *latest = null;
+            for(auto const &msg : messages) {
+                if(msg.message == WM_SCAN_FOLDER) {
+                    delete[] latest;
+                    latest = reinterpret_cast<wchar const *>(msg.lParam);
                 }
             }
+            if(latest != null) {
+                do_folder_scan(latest);
+            }
+        }
+
+        // free any requests which arrived as we were quitting
+        MSG msg;
+        while(PeekMessageW(&msg, null, WM_SCAN_FOLDER, WM_SCAN_FOLDER, PM_REMOVE)) {
+            delete[] reinterpret_cast<wchar const *>(msg.lParam);
+        }
+
+        if(SUCCEEDED(com_hr)) {
+            CoUninitialize();
         }
         LOG_INFO(L"Scanner thread exit");
     }
@@ -3298,6 +3603,15 @@ namespace
 
     HRESULT render()
     {
+        // still trying to get a device back after losing it?
+
+        if(device_retry_pending) {
+            CHK_HR(recover_from_device_lost(E_PENDING));
+            if(device_retry_pending) {
+                return S_OK;
+            }
+        }
+
         // create d3d stuff if necessary
 
         if(d3d_device.Get() == null) {
@@ -3522,7 +3836,10 @@ namespace
             }
         }
 
-        draw_text_overlays();
+        HRESULT text_hr = draw_text_overlays();
+        if(is_device_lost(text_hr)) {
+            return recover_from_device_lost(text_hr);
+        }
 
 #if IMAGEVIEW_AUTOMATION
         if(!capture_path.empty()) {
@@ -3532,18 +3849,73 @@ namespace
 
         HRESULT hr = swap_chain->Present(1, 0);
 
-        if(hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+#if IMAGEVIEW_AUTOMATION
+        if(simulate_device_lost) {
+            simulate_device_lost = false;
+            hr = DXGI_ERROR_DEVICE_REMOVED;
+        }
+#endif
 
-            CHK_HR(create_device());
-
-            CHK_HR(create_resources());
-
-            if(current_file != null) {
-                CHK_HR(display_image(current_file));
-            }
+        if(is_device_lost(hr)) {
+            return recover_from_device_lost(hr);
         }
 
-        return hr;
+        CHK_HR(hr);
+
+        present_occluded = hr == DXGI_STATUS_OCCLUDED;
+
+        return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // does something on screen need updating even if no messages arrive?
+
+    // returns why, or null if nothing is animating
+
+    char const *animating_reason()
+    {
+        // window is shown after the first image arrives or 1/4 second, whichever comes first
+        if(!initial_show_done) {
+            return "initial_show";
+        }
+
+        // zoom/pan lerp (lerp() snaps when close, so these become exactly equal)
+        if(current_rect.x != target_rect.x || current_rect.y != target_rect.y || current_rect.w != target_rect.w ||
+           current_rect.h != target_rect.h) {
+            return "zoom_pan";
+        }
+
+        if(copy_flashing) {
+            return "copy_flash";
+        }
+
+        // banner message fading out (+ a little so the last, fully transparent, frame gets drawn)
+        if(!current_message.empty() && message_fade_time > 0 &&
+           (app_timer.wall_time() - message_timestamp) < (message_fade_time + 0.1)) {
+            return "message_fade";
+        }
+
+        // marching ants
+        if((select_active || selecting) && settings.dash_anim_speed != 0) {
+            return "selection_ants";
+        }
+
+        // crosshairs dashes (and polling the alt key in case it's released while we're not focused)
+        if(crosshairs_active) {
+            return "crosshairs";
+        }
+
+        // settings dialog sections expanding/contracting
+        if(settings_ui::is_animating()) {
+            return "settings_dialog";
+        }
+
+        return null;
+    }
+
+    bool is_animating()
+    {
+        return animating_reason() != null;
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -3556,14 +3928,19 @@ namespace
 
         app_timer.update();
 
-        float delta_t = static_cast<float>(std::min(app_timer.delta(), 0.25));
+        // after an idle period the elapsed time is meaningless, use a nominal frame time
+        float delta_t = timer_resync ? (1.0f / 60.0f) : static_cast<float>(std::min(app_timer.delta(), 0.1));
+        timer_resync = false;
+
+        // never overshoot, even if a frame took a long time
+        float lerp_factor = std::min(1.0f, 20 * delta_t);
 
         auto lerp = [=](float &a, float &b) {
             float d = b - a;
             if(fabsf(d) <= 1.0f) {
                 a = b;
             } else {
-                a += d * 20 * delta_t;
+                a += d * lerp_factor;
             }
         };
 
@@ -3587,17 +3964,21 @@ namespace
 
         // delay showing window until file is loaded (or 1/4 second, whichever comes first)
 
-        if(frame_count > 0 && (app_timer.wall_time() > 0.25 || image_texture.Get() != null) &&
-           !IsWindowVisible(window)) {
+        if(!initial_show_done && frame_count > 0 && (app_timer.wall_time() > 0.25 || image_texture.Get() != null)) {
 
-            // don't use saved window placement if it wasn't loaded from saved settings
-            // (or its in fullscreen mode)
+            initial_show_done = true;
 
-            if(settings.first_run || settings.fullscreen) {
-                ShowWindow(window, SW_SHOW);
-                settings.first_run = false;
-            } else if(!settings.fullscreen) {
-                SetWindowPlacement(window, &settings.window_placement);
+            if(!IsWindowVisible(window)) {
+
+                // don't use saved window placement if it wasn't loaded from saved settings
+                // (or its in fullscreen mode)
+
+                if(settings.first_run || settings.fullscreen) {
+                    ShowWindow(window, SW_SHOW);
+                    settings.first_run = false;
+                } else if(!settings.fullscreen) {
+                    SetWindowPlacement(window, &settings.window_placement);
+                }
             }
         }
 
@@ -4614,14 +4995,19 @@ namespace
         std::string idle_json()
         {
             bool idle = loading_files.empty() && !folder_scan_pending() && rect_settled() && !copy_flashing &&
-                        IsWindowVisible(window);
+                        IsWindowVisible(window) && !device_retry_pending;
             return ok_response(json_object{}
                                    .add("idle", idle)
                                    .add("loading", static_cast<uint64>(loading_files.size()))
                                    .add("scan_pending", folder_scan_pending())
                                    .add("rect_settled", rect_settled())
                                    .add("copy_flashing", copy_flashing)
-                                   .add("visible", IsWindowVisible(window) != FALSE));
+                                   .add("visible", IsWindowVisible(window) != FALSE)
+                                   .add("animating", is_animating())
+                                   .add("animating_reason", animating_reason() ? animating_reason() : "")
+                                   .add("redraw_requested", redraw_requested)
+                                   .add("present_occluded", present_occluded)
+                                   .add("device_retry_pending", device_retry_pending));
         }
 
         //////////////////////////////////////////////////////////////////////
@@ -5054,6 +5440,36 @@ namespace
                                        .add("render_hresult", std::format("0x{:08X}", static_cast<uint32>(hr))));
             }
 
+            if(cmd == L"message_stats") {
+                // counts of messages received by the main window since the last reset
+                std::vector<std::string> items;
+                for(auto const &m : message_counts) {
+                    items.push_back(json_object{}
+                                        .add("msg", std::format("0x{:04X}", m.first))
+                                        .add("count", m.second)
+                                        .str());
+                }
+                std::string result =
+                    ok_response(json_object{}.add_raw("messages", json_array(items)).add("frame_count", frame_count));
+                if(argc > 1 && args[1] == L"reset") {
+                    message_counts.clear();
+                }
+                return result;
+            }
+
+            if(cmd == L"simulate_device_lost") {
+                // next Present() reports DXGI_ERROR_DEVICE_REMOVED, exercising the recovery path
+                simulate_device_lost = true;
+                HRESULT hr = render();
+                if(FAILED(hr)) {
+                    return error_response(hr, "render after simulated device loss");
+                }
+                return ok_response(json_object{}
+                                       .add("device", d3d_device.Get() != null)
+                                       .add("has_texture", image_texture.Get() != null)
+                                       .add("device_retry_pending", device_retry_pending));
+            }
+
             if(cmd == L"settings") {
                 std::vector<std::pair<std::wstring, std::wstring>> values;
                 HRESULT hr = settings.get_all(values);
@@ -5117,6 +5533,18 @@ namespace
 
     LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
     {
+        // render on demand: assume anything which reaches the window might change what's on screen
+        // (this catches sent messages too, which never go through the main loop)
+        // except raw mouse input, which arrives for all mouse movement, even when we're in the
+        // background (RIDEV_INPUTSINK) - it only matters when zooming, and that animates anyway
+        if(message != WM_INPUT) {
+            redraw_requested = true;
+        }
+
+#if IMAGEVIEW_AUTOMATION
+        message_counts[message] += 1;
+#endif
+
 #if defined(_DEBUG) && 0
         switch(message) {
         case WM_INPUT:
@@ -5161,7 +5589,32 @@ namespace
             HANDLE_MSG(hwnd, WM_DESTROY, OnDestroy);
             HANDLE_MSG(hwnd, WM_MENUCHAR, OnMenuChar);
             HANDLE_MSG(hwnd, WM_DPICHANGED, OnDpiChanged);
-            HANDLE_MSG(hwnd, WM_INPUT, OnInput);
+        // clipboard delayed rendering for the PNG format (see copy_selection)
+        case WM_RENDERFORMAT:
+            if(static_cast<UINT>(wParam) == png_clipboard_format()) {
+                render_clipboard_png();
+            }
+            return 0;
+
+        case WM_RENDERALLFORMATS:
+            // we're exiting and still own the clipboard, render the PNG so it stays available
+            if(SUCCEEDED(open_clipboard(hwnd))) {
+                if(GetClipboardOwner() == hwnd) {
+                    render_clipboard_png();
+                }
+                CloseClipboard();
+            }
+            return 0;
+
+        case WM_DESTROYCLIPBOARD:
+            // someone else owns the clipboard now, forget the PNG
+            clipboard_png.reset();
+            return 0;
+
+        case WM_INPUT:
+            // must call DefWindowProc for WM_INPUT so the system can clean up
+            OnInput(hwnd, reinterpret_cast<HRAWINPUT>(lParam));
+            return DefWindowProcW(hwnd, message, wParam, lParam);
             HANDLE_MSG(hwnd, WM_ENTERSIZEMOVE, OnEnterSizeMove);
             HANDLE_MSG(hwnd, WM_EXITSIZEMOVE, OnExitSizeMove);
             HANDLE_MSG(hwnd, WM_POWERBROADCAST, OnPowerBroadcast);
@@ -5507,12 +5960,22 @@ namespace
             }
         }
 
-        MSG msg;
-        msg.message = WM_NULL;
+        // main loop: process all pending messages, then draw a frame if anything changed or
+        // is animating, else sleep until a message arrives
+        // when occluded (e.g. minimized) Present() returns immediately, so animations are
+        // throttled rather than spinning
 
-        while(msg.message != WM_QUIT) {
+        MSG msg{};
+        bool quit = false;
 
-            if(PeekMessageW(&msg, null, 0, 0, PM_REMOVE)) {
+        while(!quit) {
+
+            while(PeekMessageW(&msg, null, 0, 0, PM_REMOVE)) {
+
+                if(msg.message == WM_QUIT) {
+                    quit = true;
+                    break;
+                }
 
                 if(settings_ui::handle_dialog_message(&msg)) {
                     continue;
@@ -5523,15 +5986,47 @@ namespace
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+            }
 
-            } else {
+            if(quit) {
+                break;
+            }
 
-                HRESULT hr = update();
-                if(FAILED(hr)) {
+            bool animating = is_animating();
 
-                    error_message_box(localize(IDS_FATAL_ERROR), hr);
-                    break;
+            DWORD wait_ms = 0;
+
+            if(device_retry_pending) {
+                wait_ms = 250;
+            } else if(!redraw_requested) {
+                if(!animating) {
+                    wait_ms = INFINITE;
+                } else if(present_occluded) {
+                    wait_ms = initial_show_done ? 100 : 10;
                 }
+            }
+
+            if(wait_ms != 0) {
+
+                DWORD wait_result = MsgWaitForMultipleObjectsEx(0, null, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+
+                if(wait_ms == INFINITE || !animating) {
+                    timer_resync = true;
+                }
+
+                // messages arrived - process them first
+                if(wait_result != WAIT_TIMEOUT) {
+                    continue;
+                }
+            }
+
+            redraw_requested = false;
+
+            HRESULT hr = update();
+            if(FAILED(hr)) {
+
+                error_message_box(localize(IDS_FATAL_ERROR), hr);
+                break;
             }
         }
 

@@ -573,4 +573,12 @@ namespace imageview::settings_ui
     {
         update_sections(settings_container);
     }
+
+    //////////////////////////////////////////////////////////////////////
+    // true while sections are expanding/contracting (main loop keeps calling update())
+
+    bool settings_page_animating()
+    {
+        return sections_should_update;
+    }
 }

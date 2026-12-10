@@ -21,32 +21,62 @@ python tools/ivctl.py launch --fresh       # add --release to test the Release b
 
 ## P1 - high impact
 
-### [ ] IV-01 Busy-spins a core when minimized; renders continuously when idle
+### [x] IV-01 Busy-spins a core when minimized; renders continuously when idle
 - **Where:** `main()` message loop (`PeekMessage` / `update()`), `render()` → `Present(1,0)`; `s_in_suspend`/`s_minimized` tracked but unused.
 - **Problem:** `update()`/`render()` run whenever the queue is empty. Minimized, `Present` returns `DXGI_STATUS_OCCLUDED` immediately, so it's a pure spin. Visible, it renders at the monitor's refresh rate forever, even with a static image.
 - **Measured:** minimized for 3 s = 4.6 s CPU. Visible idle = about 0.17 s per 3 s, and `frame_count` climbs at about 144/s.
 - **Fix:** render only when dirty or animating (lerp in progress, message fading, selection marching ants, copy flash, crosshairs). Otherwise block in `MsgWaitForMultipleObjects`/`GetMessage`. When occluded or minimized, wait for a message instead of presenting. The "marching ants" and crosshair animations need a timer-driven redraw while they're active.
 - **Verify:** `perf` CPU delta over 3 s minimized (`show min`) should be ≈ 0. When visible and idle, `state.window.frame_count` should stop increasing after `wait_idle`. Animations still work (`select`, then `screenshot` twice, and the ants move).
 
-### [ ] IV-02 Device-lost recovery returns the error, so the app quits
+- **Done:**
+  - The main loop draws a frame only if a message reached the window (`redraw_requested`, set in `WndProc` so sent messages count too) or `is_animating()` says something is moving: zoom/pan lerp, banner fade, copy flash, marching ants, crosshairs, settings sections, or the initial show. Otherwise it blocks in `MsgWaitForMultipleObjectsEx`.
+  - When `Present` reports occluded, animation frames are throttled to 10/s.
+  - `WM_INPUT` no longer requests a redraw. With `RIDEV_INPUTSINK` it arrives for every mouse movement system-wide, about 470/s observed. It is now also passed to `DefWindowProc`.
+  - The first frame after idle uses a nominal dt, and the lerp factor is clamped so it can't overshoot.
+- **Result:**
+  - minimized: 4.6 s → 0.06 s CPU per 3 s;
+  - visible and idle: 357 → 1 frames per 3 s, and that 1 is the automation query itself;
+  - zoom, ants and banner fade verified still animating.
+
+### [x] IV-02 Device-lost recovery returns the error, so the app quits
 - **Where:** `render()`, the tail after `Present`.
 - **Problem:** after recreating the device and resources it does `return hr;` with the original `DXGI_ERROR_DEVICE_REMOVED`, `update()` fails, and the main loop shows "fatal error" and exits. Also `create_resources()` ignores `create_device()` failure, `ResizeBuffers` errors other than removed/reset are ignored, and `EndDraw` `D2DERR_RECREATE_TARGET` is ignored.
 - **Fix:** return S_OK after a successful recovery. Release `swap_chain` before recreating. Recreate the image texture from `current_file` without bumping `view_count`/`files_loaded`. Check the other HRESULTs.
 - **Verify:** hard to trigger for real. Add an automation command `simulate_device_lost` that forces the recovery path (e.g. `ID3D11Device5`/`dxgidebug` isn't available on all systems, so simplest is a test flag that makes `render()` treat the next `Present` as `DEVICE_REMOVED`). Then `state` shows the same image and the app is still running.
 
-### [ ] IV-03 Loader/scanner threads strand messages (stuck "loading…", dead next/prev)
+- **Done:**
+  - `recover_from_device_lost()` releases every device object, recreates device, resources and the image texture without `show_image` side effects, and returns S_OK.
+  - Triggered by device-lost from `Present`, `ResizeBuffers` or `EndDraw` (`D2DERR_RECREATE_TARGET`).
+  - If recreation fails, it retries every 250 ms instead of exiting.
+  - `create_resources` now checks `create_device` and other `ResizeBuffers` errors.
+  - New automation command: `simulate_device_lost`.
+- **Result:** 3× simulated loss on Release and Debug (debug layer, break-on-error): image, rotation and selection preserved; `view_count`/`files_loaded` unchanged; copy still works. 80× repeated: memory flat after driver warm-up.
+
+### [x] IV-03 Loader/scanner threads strand messages (stuck "loading…", dead next/prev)
 - **Where:** `file_loader_function()`, `scanner_function()`.
 - **Problem:** `MsgWaitForMultipleObjects(..., QS_POSTMESSAGE)` only wakes for *new* input. Each wake handles one message, so if two are queued, the second sits there until another message arrives.
 - **Fix:** pass `MWMO_INPUTAVAILABLE` (via `MsgWaitForMultipleObjectsEx`) and drain with a `PeekMessage` loop. Better still, replace both with a proper work queue (condition variable or IOCP) plus a bounded worker pool. That also fixes IV-24.
 - **Verify:** `load T/nav/img_01.png`, `wait_idle`, `setting cache_size_mb 16` (so neighbours aren't cached), then `batch` with `key right` ×5 back to back, then `wait_idle 5000`. `state.current_file` must be `img_06.png` and `cache.loading` empty. Today this can hang on an earlier image.
 
-### [ ] IV-04 WIC frame decoder leaked on every decode
+- **Done:**
+  - Shared `get_thread_messages()` uses `MWMO_INPUTAVAILABLE` and drains the queue.
+  - The scanner only scans the newest request (the UI ignores stale results anyway) and frees unprocessed requests at exit.
+  - Checked `CoInitializeEx` in the scanner.
+  - The pool/worker restructure is left for IV-24.
+- **Result:** fixture `bigfolder/` (20k files). `load bigfolder/…`, `load nav/…`, `load exif/…` back to back: before, 3/3 runs stuck with `scan_pending` forever; after, 3/3 correct and next/prev works.
+
+### [x] IV-04 WIC frame decoder leaked on every decode
 - **Where:** `image::decode()`: `ComPtr<IWICBitmapSource> bmp_src = frame.Detach();`
 - **Problem:** constructing a `ComPtr` from a raw pointer AddRefs, and `Detach` already transferred the reference, so the frame, decoder and stream leak.
 - **Fix:** `bmp_src.Attach(frame.Detach())` or `CHK_HR(frame.As(&bmp_src))`.
 - **Verify:** `load T/nav/img_01.png`, then `key right` ×29 then `key left` ×29 several times with `setting cache_size_mb 16`. `perf.private_mb` and `handles` should plateau instead of growing.
 
-### [ ] IV-05 Background clipboard PNG thread races / adds stale data
+- **Done:** `CHK_HR(frame.As(&bmp_src))`.
+- **Result:** A/B with the same build otherwise, 8 rounds of 58 decodes (`cache_size_mb 1`):
+  - before: +7.6 MB private;
+  - after: +1.8 MB and flattening (log ring buffer and heap warm-up).
+
+### [x] IV-05 Background clipboard PNG thread races / adds stale data
 - **Where:** `copy_selection()` (the detached `std::thread`) and `image::copy_pixels_as_png()`.
 - **Problem:** the PNG is added later without `EmptyClipboard` or any ownership check:
   - two quick copies can leave the older PNG next to the newer DIB;
@@ -56,11 +86,33 @@ python tools/ivctl.py launch --fresh       # add --release to test the Release b
 - **Fix:** render all formats on the UI thread from a delayed-rendering owner window (`SetClipboardData(fmt, NULL)` plus `WM_RENDERFORMAT`), or encode first and then set all formats in one Open/Empty/Set/Close. Alternatively, record `GetClipboardSequenceNumber()` after setting the DIB and only add the PNG if it hasn't changed. Retry `OpenClipboard` briefly, free the `HGLOBAL` on failure, and track the thread.
 - **Verify:** `load T/basic/gradient_256x256.png`, `select 0 0 10 10`, `command copy`, `select 0 0 200 200`, `command copy`, wait 2 s, then `paste`. `state.current_file` must be 201×201, not 11×11. Add an automation `clipboard` command that lists formats and sizes to make this easier.
 
-### [ ] IV-06 Recent-files scan holds a mutex the UI thread needs
+- **Done:**
+  - The window owns the clipboard. The DIBs and a delayed-render PNG placeholder are set in one Open/Empty/Set/Close.
+  - The PNG is still encoded on a (now tracked) thread-pool thread.
+  - `WM_RENDERFORMAT` waits for the encode and hands it over. `WM_DESTROYCLIPBOARD` drops it. `WM_RENDERALLFORMATS` renders it at exit.
+  - `OpenClipboard` is retried.
+  - The copy path's `HGLOBAL`s use RAII (part of IV-29).
+  - `image::copy_pixels_as_png` became `encode_png_to_hglobal`.
+- **Result:**
+  - Two quick copies (11×11 then 201×201): before, the clipboard PNG was 11×11; after, 201×201.
+  - In-app paste is 201×201. The PNG survives app exit.
+  - The "other app grabs clipboard mid-encode" race didn't reproduce before the fix, but it is now impossible by construction.
+
+### [x] IV-06 Recent-files scan holds a mutex the UI thread needs
 - **Where:** `recent_files::init()` (lock held for the whole Recent-folder walk), `recent_files::add()` (called from `show_image` on the UI thread).
 - **Problem:** the first image shown can freeze the UI until all `.lnk` files are resolved, and `file::exists` on dead network targets can take seconds each.
 - **Fix:** build the list in a local container without the lock, then swap it in under the lock. Have `add()` never block on the scan (queue additions and merge them).
 - **Verify:** add a temporary slow-down (or a `.lnk` in `%APPDATA%\Microsoft\Windows\Recent` pointing at `\\nonexistent\share\x.png`), `launch` with a file argument, then `wait_idle`. The `log` timestamps for "Loading" vs "RECENT FILE" lines and `idle` responsiveness show whether the UI blocked. `state` should answer in < 100 ms during the scan.
+
+- **Done:**
+  - The scan builds a local set and merges it under a brief lock at the end. Files added meanwhile keep their newer times.
+  - The scan is cancellable, and the exit wait is bounded by one shortcut resolution.
+  - Checked `SHGetKnownFolderPath`.
+  - Test hook (automation only): env `IMAGEVIEW_TEST_SLOW_RECENT_SCAN=<ms>`.
+- **Result:** with a 4 s simulated scan:
+  - before: showing the first image froze the UI for 3.8 s;
+  - after: 80 ms;
+  - quit mid-scan: 0.2 s.
 
 ---
 
@@ -185,9 +237,11 @@ python tools/ivctl.py launch --fresh       # add --release to test the Release b
 - **Fix:** `CPUAccessFlags = 0` (it's copied to a staging texture anyway).
 - **Verify:** Debug build with the D3D debug layer: `select 0 0 10 10`, `command copy`, `command crop`. `log 0 50 D3D11` is clean and both commands succeed.
 
-### [ ] IV-29 `HGLOBAL` leaks on clipboard error paths
+### [~] IV-29 `HGLOBAL` leaks on clipboard error paths
 - **Where:** `copy_selection()`, `copy_pixels_as_png()`, `copy_string_to_clipboard()`.
 - **Fix:** `GlobalFree` on every failure path before ownership passes to `SetClipboardData`.
+
+- **Partly done:** `copy_selection()` and `encode_png_to_hglobal()` are fixed as part of IV-05. `copy_string_to_clipboard()` is still open.
 
 ### [ ] IV-30 `WM_NCCREATE` not passed to `DefWindowProc`
 - **Where:** `OnNCCreate()` / `WndProc`.
@@ -221,10 +275,12 @@ python tools/ivctl.py launch --fresh       # add --release to test the Release b
 - **Fix:** only set `current_file`/`rotation` after the texture is created.
 - **Verify:** add a test hook to fail `create_texture` and check that `state.current_file` is unchanged.
 
-### [ ] IV-35 Folder scan failure never reported; path buffer leaked on early return
+### [~] IV-35 Folder scan failure never reported; path buffer leaked on early return
 - **Where:** `do_folder_scan()`.
 - **Fix:** always send a result (with an hresult) to the UI. Free `folder_path` via RAII before any `CHK_HR`. Show a message on failure.
 - **Verify:** `load` a file in a folder you can read but not list (deny List Folder on a test dir). `state.folder.scan_pending` becomes false and a message is shown.
+
+- **Partly done:** `do_folder_scan` owns the path buffer via `unique_ptr` (fixed alongside IV-03). Failure reporting is still open.
 
 ### [ ] IV-36 Dead "first file failed → quit" branch in `display_image`
 - **Where:** `display_image()`; failed loads never get there (`on_file_load_complete` handles them).
@@ -277,18 +333,22 @@ python tools/ivctl.py launch --fresh       # add --release to test the Release b
 - `wcex.cbSize = sizeof(WNDCLASSEXA)`
 - unused `file_loader` indirection thread once IV-03/IV-24 are done
 
-### [ ] IV-46 Unchecked results flagged by /analyze
+### [~] IV-46 Unchecked results flagged by /analyze
 - `file_types_handler.cpp` `check_registry_value`: `value_size` uninitialised before the size query (C6001; benign but initialise it).
 - `scanner_function`: `CoInitialize` result ignored (C6031).
 - **Verify:** `cmake -DIMAGEVIEW_CODE_ANALYSIS=ON` build is warning-free.
+
+- **Partly done:** the scanner `CoInitialize` is fixed (IV-03). `value_size` is still open.
 
 ---
 
 ## Automation hooks to add as fixes need them
 
-These came up while writing the verify steps above:
+These came up while writing the verify steps above. Also added along the way:
+- `message_stats [reset]`: per-message counts for the main window.
+- `ivctl launch --exe PATH`: for A/B runs against an older build.
 
-- `simulate_device_lost` (IV-02)
+- ~~`simulate_device_lost` (IV-02)~~ done
 - `clipboard` (list formats/sizes) and `set_clipboard_dib` (IV-05, IV-15)
 - `drop <path>` (IV-13)
 - `focus` (IV-16)

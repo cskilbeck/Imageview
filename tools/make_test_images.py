@@ -5,6 +5,7 @@ Generate test images for driving ImageView with tools/ivctl.py.
     python tools/make_test_images.py [OUTDIR]      (default: build/test_images)
 
 Creates:
+    bigfolder/  20000 files (one real) to make folder scans slow
     basic/      a few small images with known pixel values (PNG, BMP, alpha)
     nav/        30 numbered solid-colour PNGs for next/prev/cache testing
     edge/       oversized (>16384px), truncated, zero-byte and not-an-image files
@@ -129,6 +130,17 @@ def main():
     with open(os.path.join(edge, "not_an_image.png"), "w") as f:
         f.write("this is not a png\n")
     write_solid_png(os.path.join(edge, "name with spaces & ünïcödé.png"), 50, 50, (255, 128, 0, 255))
+
+    # big folder: lots of (empty) files so a folder scan takes a measurable time
+    big = os.path.join(out, "bigfolder")
+    os.makedirs(big, exist_ok=True)
+    big_count = 20000
+    if len(os.listdir(big)) < big_count:
+        for i in range(big_count):
+            p = os.path.join(big, f"f{i:05d}.png")
+            if not os.path.exists(p):
+                open(p, "wb").close()
+    write_solid_png(os.path.join(big, "f00000.png"), 64, 64, (0, 200, 200, 255))
 
     # exif orientation: the stored pixels are pre-transformed so that a viewer which
     # applies the orientation tag correctly ALWAYS shows the canonical image:

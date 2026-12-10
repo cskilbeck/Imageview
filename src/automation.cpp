@@ -599,6 +599,8 @@ namespace
             "window <x> <y> <w> <h>                move/resize the main window",
             "show <normal|min|max|restore|hide>    ShowWindow",
             "screenshot <path.png>                 render a frame and save the back buffer",
+            "simulate_device_lost                  make the next Present fail with DEVICE_REMOVED",
+            "message_stats [reset]                 counts of messages received by the main window",
             "settings                              all settings (name -> value)",
             "setting <name> [value]                get or set a setting (applied like the dialog does)",
         };

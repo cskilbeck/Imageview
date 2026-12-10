@@ -311,4 +311,11 @@ namespace imageview::settings_ui
         }
         animate_settings_page(active_tabs[settings_page]->hwnd);
     }
+
+    //////////////////////////////////////////////////////////////////////
+
+    bool is_animating()
+    {
+        return settings_dlg != null && !active_tabs.empty() && settings_page_animating();
+    }
 }

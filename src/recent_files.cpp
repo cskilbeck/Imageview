@@ -23,23 +23,51 @@ namespace
         };
     };
 
+    // set when the scan of the Recent folder is complete (or abandoned)
     HANDLE recent_files_event;
+
+    // set to abandon the scan (at exit)
+    std::atomic<bool> cancel_scan{ false };
+
+    // protects all_files - only ever held briefly, never during the scan itself
     std::mutex recent_files_mutex;
     std::set<recent_file_t> all_files;
 
-    void insert_or_update_recent_file(std::wstring const &full_path, FILETIME const &time)
+    void insert_or_update_recent_file(std::set<recent_file_t> &files,
+                                      std::wstring const &full_path,
+                                      FILETIME const &time)
     {
-        for(auto it = all_files.begin(); it != all_files.end(); ++it) {
+        for(auto it = files.begin(); it != files.end(); ++it) {
             if(_wcsicmp(it->file_path.c_str(), full_path.c_str()) == 0) {
                 if(CompareFileTime(&time, &it->file_time) > 0) {
-                    all_files.erase(it);
-                    all_files.emplace(full_path, time);
+                    files.erase(it);
+                    files.emplace(full_path, time);
                 }
                 return;
             }
         }
-        all_files.emplace(full_path, time);
+        files.emplace(full_path, time);
     }
+
+#if IMAGEVIEW_AUTOMATION
+    // test hook: IMAGEVIEW_TEST_SLOW_RECENT_SCAN=<ms> simulates slow shortcut resolution
+    // (e.g. shortcuts to files on dead network shares)
+    void test_slow_scan_delay()
+    {
+        if(!imageview::automation::enabled()) {
+            return;
+        }
+        wchar_t buf[32]{};
+        if(GetEnvironmentVariableW(L"IMAGEVIEW_TEST_SLOW_RECENT_SCAN", buf, _countof(buf)) == 0) {
+            return;
+        }
+        int ms = _wtoi(buf);
+        LOG_INFO(L"TEST: slowing recent files scan by {}ms", ms);
+        for(int t = 0; t < ms && !cancel_scan; t += 10) {
+            Sleep(10);
+        }
+    }
+#endif
 }
 
 namespace imageview::recent_files
@@ -60,10 +88,15 @@ namespace imageview::recent_files
             DEFER(CoUninitialize());
             DEFER(SetEvent(recent_files_event));
 
-            PWSTR recent_file_path;
+            PWSTR recent_file_path = null;
 
-            SHGetKnownFolderPath(FOLDERID_Recent, KF_FLAG_DEFAULT, null, &recent_file_path);
+            HRESULT folder_hr = SHGetKnownFolderPath(FOLDERID_Recent, KF_FLAG_DEFAULT, null, &recent_file_path);
             DEFER(CoTaskMemFree(recent_file_path));
+
+            if(FAILED(folder_hr)) {
+                LOG_ERROR(L"Can't get Recent folder: {}", windows_error_message(folder_hr));
+                return;
+            }
 
             wchar *wild_path;
             HRESULT hr = PathAllocCombine(recent_file_path, L"*.lnk", PATHCCH_NONE, &wild_path);
@@ -73,7 +106,13 @@ namespace imageview::recent_files
             }
             DEFER(LocalFree(wild_path));
 
-            auto rflock = std::lock_guard{ recent_files_mutex };
+            // build the list without holding the lock: resolving shortcuts can be very slow
+            // (e.g. targets on network shares) and the UI thread calls add() for every image shown
+            std::set<recent_file_t> found_files;
+
+#if IMAGEVIEW_AUTOMATION
+            test_slow_scan_delay();
+#endif
 
             WIN32_FIND_DATAW find_data;
             HANDLE f = FindFirstFileExW(
@@ -84,6 +123,11 @@ namespace imageview::recent_files
                 DEFER(FindClose(f));
 
                 do {
+
+                    if(cancel_scan) {
+                        LOG_INFO(L"Recent files scan cancelled");
+                        return;
+                    }
 
                     // this is a bit hacky
                     // assume that the .lnk filename is {original_filename.ext}.lnk
@@ -145,9 +189,15 @@ namespace imageview::recent_files
                                                ? access_time
                                                : find_data.ftLastWriteTime;
 
-                    insert_or_update_recent_file(full_path, recent_time);
+                    insert_or_update_recent_file(found_files, full_path, recent_time);
 
                 } while(FindNextFileW(f, &find_data));
+            }
+
+            // merge (files added while scanning keep their time if it's newer)
+            auto rflock = std::lock_guard{ recent_files_mutex };
+            for(auto const &found : found_files) {
+                insert_or_update_recent_file(all_files, found.file_path, found.file_time);
             }
         })
             .detach();
@@ -157,6 +207,9 @@ namespace imageview::recent_files
 
     void wait_for_recent_files()
     {
+        // called at exit: don't wait for the whole scan, just for the thread to notice
+        // (at most one shortcut resolution)
+        cancel_scan = true;
         WaitForSingleObject(recent_files_event, INFINITE);
     }
 
@@ -170,7 +223,7 @@ namespace imageview::recent_files
 
         {
             auto rflock = std::lock_guard{ recent_files_mutex };
-            insert_or_update_recent_file(filename, access_time);
+            insert_or_update_recent_file(all_files, filename, access_time);
         }
 
         // don't pollute the shell's Recent Items with test files

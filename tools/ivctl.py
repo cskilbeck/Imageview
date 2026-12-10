@@ -8,7 +8,7 @@ that, and also points the app at a separate settings registry key so tests
 never touch your real settings or your normal ImageView window.
 
 Usage:
-    ivctl.py launch [--release] [--fresh] [--startup-defaults] [-- app args...]
+    ivctl.py launch [--release | --exe PATH] [--fresh] [--startup-defaults] [-- app args...]
     ivctl.py kill
     ivctl.py batch [FILE]          # one command per line (shell quoting), '-' or no FILE = stdin
     ivctl.py <command> [args...]   # any automation command, e.g.
@@ -117,6 +117,7 @@ def exe_path(release):
 
 def cmd_launch(name, argv):
     release = False
+    exe_override = None
     fresh = False
     startup_defaults = False
     app_args = []
@@ -127,6 +128,9 @@ def cmd_launch(name, argv):
             release = True
         elif a == "--debug":
             release = False
+        elif a == "--exe":
+            i += 1
+            exe_override = os.path.abspath(argv[i])
         elif a == "--fresh":
             fresh = True
         elif a == "--startup-defaults":
@@ -144,7 +148,7 @@ def cmd_launch(name, argv):
         print(json.dumps({"ok": False, "error": "an automation instance is already running", "instance": existing}))
         return 1
 
-    exe = exe_path(release)
+    exe = exe_override or exe_path(release)
     if not os.path.exists(exe):
         print(json.dumps({"ok": False, "error": f"{exe} not found - run build.cmd"}))
         return 1

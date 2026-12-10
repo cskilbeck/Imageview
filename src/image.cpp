@@ -277,8 +277,13 @@ namespace imageview::image
     /////////////////////////////////////////////////////////////////////
     // copy image as a png to the clipboard
 
-    HRESULT copy_pixels_as_png(byte const *pixels, uint w, uint h)
+    HRESULT encode_png_to_hglobal(byte const *pixels, uint w, uint h, HGLOBAL *result)
     {
+        if(pixels == null || result == null || w == 0 || h == 0) {
+            return E_INVALIDARG;
+        }
+        *result = null;
+
         auto wic = get_wic();
 
         if(wic == null) {
@@ -293,10 +298,10 @@ namespace imageview::image
         stream.Attach(SHCreateMemStream(nullptr, 0));
 
         if(!stream) {
-            return HRESULT_FROM_WIN32(GetLastError());
+            return E_OUTOFMEMORY;
         }
 
-        png_encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+        CHK_HR(png_encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache));
 
         ComPtr<IPropertyBag2> property_bag;
         ComPtr<IWICBitmapFrameEncode> frame;
@@ -330,30 +335,38 @@ namespace imageview::image
         CHK_HR(stream->Seek({ 0 }, STREAM_SEEK_END, reinterpret_cast<ULARGE_INTEGER *>(&stream_size)));
         CHK_HR(stream->Seek({ 0 }, STREAM_SEEK_SET, nullptr));
 
-        HANDLE hData = GlobalAlloc(GHND | GMEM_SHARE, stream_size);
-
-        if(hData == null) {
-            return HRESULT_FROM_WIN32(ERROR_OUTOFMEMORY);
-        }
-        byte *pData = reinterpret_cast<byte *>(GlobalLock(hData));
-
-        if(pData == null) {
-            return HRESULT_FROM_WIN32(GetLastError());
+        if(stream_size > UINT32_MAX) {
+            return HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
         }
 
-        ULONG got;
-        CHK_HR(stream->Read(pData, static_cast<ULONG>(stream_size), &got));
-        if(got != stream_size) {
-            return E_FAIL;
+        HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(stream_size));
+
+        if(data == null) {
+            return E_OUTOFMEMORY;
         }
 
-        GlobalUnlock(hData);
+        byte *buffer = reinterpret_cast<byte *>(GlobalLock(data));
 
-        CHK_BOOL(OpenClipboard(null));
-        DEFER(CloseClipboard());
+        if(buffer == null) {
+            HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+            GlobalFree(data);
+            return hr;
+        }
 
-        CHK_BOOL(SetClipboardData(RegisterClipboardFormatW(L"PNG"), hData));
+        ULONG got = 0;
+        HRESULT hr = stream->Read(buffer, static_cast<ULONG>(stream_size), &got);
 
+        GlobalUnlock(data);
+
+        if(SUCCEEDED(hr) && got != stream_size) {
+            hr = E_FAIL;
+        }
+        if(FAILED(hr)) {
+            GlobalFree(data);
+            return hr;
+        }
+
+        *result = data;
         return S_OK;
     }
 
@@ -450,7 +463,8 @@ namespace imageview::image
 
         // first upcast frame decoder to a bitmap source
 
-        ComPtr<IWICBitmapSource> bmp_src = frame.Detach();
+        ComPtr<IWICBitmapSource> bmp_src;
+        CHK_HR(frame.As(&bmp_src));
 
         // 1. rescale if src image exceeds max_texture_size
 

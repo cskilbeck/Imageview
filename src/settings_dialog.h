@@ -9,4 +9,7 @@ namespace imageview::settings_ui
     void new_settings_update();
 
     void update();
+
+    // true if update() needs calling again next frame
+    bool is_animating();
 }
