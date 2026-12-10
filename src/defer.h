@@ -35,16 +35,16 @@ namespace imageview::defer
         }
     };
 
-    template <typename F> defer_finalizer<F> deferred(F &&f)
+    template <typename F> defer_finalizer<std::decay_t<F>> deferred(F &&f)
     {
-        return defer_finalizer<F>(std::forward<F>(f));
+        return defer_finalizer<std::decay_t<F>>(std::forward<F>(f));
     }
 
     static struct
     {
-        template <typename F> defer_finalizer<F> operator<<(F &&f)
+        template <typename F> defer_finalizer<std::decay_t<F>> operator<<(F &&f)
         {
-            return defer_finalizer<F>(std::forward<F>(f));
+            return defer_finalizer<std::decay_t<F>>(std::forward<F>(f));
         }
     } deferrer;
 }
@@ -53,4 +53,4 @@ namespace imageview::defer
 #define _DEFER_TOKENPASTE2(x, y) _DEFER_TOKENPASTE(x, y)
 
 #define SCOPED imageview::defer::deferrer <<
-#define DEFER(X) auto _DEFER_TOKENPASTE2(__deferred_lambda_call, __COUNTER__) = imageview::defer::deferrer << [=] { X; }
+#define DEFER(X) auto _DEFER_TOKENPASTE2(__deferred_lambda_call, __COUNTER__) = imageview::defer::deferrer << [&] { X; }

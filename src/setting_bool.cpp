@@ -29,17 +29,13 @@ namespace
 
     void on_lbuttondown_setting_bool(HWND hwnd, BOOL fDoubleClick, int x, int y, UINT keyFlags)
     {
-        // forward all mouse clicks to the checkbox so you can click anywhere on the setting
-        // but remove that ugly dotted line outline thing
-        SendMessage(GetDlgItem(hwnd, IDC_CHECK_SETTING_BOOL), WM_LBUTTONDOWN, 0, 0);
-    }
-
-    //////////////////////////////////////////////////////////////////////
-    // BOOL setting \ WM_LBUTTONUP
-
-    void on_lbuttonup_setting_bool(HWND hwnd, int x, int y, UINT keyFlags)
-    {
-        SendMessage(GetDlgItem(hwnd, IDC_CHECK_SETTING_BOOL), WM_LBUTTONUP, 0, 0);
+        // clicking anywhere on the row toggles the checkbox without leaving a focus rectangle
+        HWND checkbox = GetDlgItem(hwnd, IDC_CHECK_SETTING_BOOL);
+        bool checked = Button_GetCheck(checkbox) == BST_CHECKED;
+        Button_SetCheck(checkbox, checked ? BST_UNCHECKED : BST_CHECKED);
+        bool_setting &setting = get_controller<bool_setting>(hwnd);
+        setting.value = !checked;
+        post_new_settings();
     }
 }
 
@@ -62,7 +58,6 @@ namespace imageview::settings_ui
 
             HANDLE_MSG(dlg, WM_LBUTTONDOWN, on_lbuttondown_setting_bool);
             HANDLE_MSG(dlg, WM_LBUTTONDBLCLK, on_lbuttondown_setting_bool);
-            HANDLE_MSG(dlg, WM_LBUTTONUP, on_lbuttonup_setting_bool);
             HANDLE_MSG(dlg, WM_COMMAND, on_command_setting_bool);
         }
         return setting_base_dlgproc(dlg, msg, wParam, lParam);

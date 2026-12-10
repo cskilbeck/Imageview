@@ -44,13 +44,8 @@
 
 //////////////////////////////////////////////////////////////////////
 
-#if USE_DIRECTCOMPOSITION
-#define _WIN32_WINNT _WIN32_WINNT_WIN8
-#define NTDDI_VERSION NTDDI_WIN8
-#else
-#define _WIN32_WINNT _WIN32_WINNT_WIN7
-#define NTDDI_VERSION NTDDI_WIN7
-#endif
+#define _WIN32_WINNT _WIN32_WINNT_WIN10
+#define NTDDI_VERSION NTDDI_WIN10_RS2
 
 #include <winsdkver.h>
 
@@ -80,14 +75,12 @@
 #include <dcomp.h>
 #include <DirectXMath.h>
 #include <wincodec.h>
-#include <Commctrl.h>
 #include <Shlobj.h>
 #include <mfapi.h>
 #include <d2d1.h>
-#include <dwrite_1.h>
+#include <dwrite_3.h>
 #include <strsafe.h>
 #include <shobjidl_core.h>
-#include <wincodec.h>
 #include <wincodecsdk.h>
 #include <propkey.h>
 #include <pathcch.h>
@@ -156,7 +149,6 @@ using Microsoft::WRL::ComPtr;
 #include "tab_explorer.h"
 #include "tab_hotkeys.h"
 #include "tab_about.h"
-#include "tab_relaunch.h"
 #include "tab_settings.h"
 #include "settings_dialog.h"
 #include "setting_controller.h"
@@ -165,7 +157,6 @@ using Microsoft::WRL::ComPtr;
 #include "setting_enum.h"
 #include "setting_color.h"
 #include "setting_ranged.h"
-#include "d3d.h"
 #include "recent_files.h"
 #include "file_types_handler.h"
 #include "automation.h"

@@ -33,11 +33,20 @@ namespace
             SetDCBrushColor(di->hDC, fill);
             SetDCPenColor(di->hDC, outline);
 
-            SelectObject(di->hDC, GetStockObject(DC_BRUSH));
-            SelectObject(di->hDC, GetStockObject(DC_PEN));
+            HGDIOBJ old_brush = SelectObject(di->hDC, GetStockObject(DC_BRUSH));
+            HGDIOBJ old_pen = SelectObject(di->hDC, GetStockObject(DC_PEN));
 
             RECT const &r = di->rcItem;
             Rectangle(di->hDC, r.left, r.top, r.right, r.bottom);
+
+            SelectObject(di->hDC, old_pen);
+            SelectObject(di->hDC, old_brush);
+
+            if((di->itemState & ODS_FOCUS) != 0) {
+                RECT fr = r;
+                InflateRect(&fr, -2, -2);
+                DrawFocusRect(di->hDC, &fr);
+            }
         }
     }
 
@@ -52,10 +61,11 @@ namespace
 
             // clicked the color button
 
-        case IDC_BUTTON_SETTINGS_BACKGROUND_COLOR: {
+        case IDC_BUTTON_SETTING_COLOR: {
 
             std::wstring title = localize(setting.string_resource_id);
-            if(dialog::select_color(GetParent(hwnd), setting.value, title.c_str()) == S_OK) {
+            HWND owner = GetAncestor(hwnd, GA_ROOT);
+            if(dialog::select_color(owner != null ? owner : GetParent(hwnd), setting.value, title.c_str()) == S_OK) {
                 setting.update_controls();
             }
         } break;
@@ -70,8 +80,14 @@ namespace
 
                 std::wstring txt;
                 if(SUCCEEDED(get_window_text(GetDlgItem(hwnd, IDC_EDIT_SETTING_COLOR), txt))) {
+                    if(!setting.alpha && txt.size() != 6) {
+                        break;
+                    }
                     uint32 new_color{};
                     if(SUCCEEDED(color_from_string(txt, new_color))) {
+                        if(!setting.alpha) {
+                            new_color |= 0xff000000;
+                        }
                         setting.value = new_color;
                         if(setting.alpha) {
                             HWND slider = GetDlgItem(hwnd, IDC_SLIDER_SETTING_COLOR);
@@ -83,6 +99,17 @@ namespace
                         InvalidateRect(hwnd, null, true);
                         post_new_settings();
                     }
+                }
+            } break;
+
+            case EN_KILLFOCUS: {
+                HWND hexedit = GetDlgItem(hwnd, IDC_EDIT_SETTING_COLOR);
+                std::wstring expected = make_uppercase(setting.alpha ? color32_to_string(setting.value)
+                                                                     : color24_to_string(setting.value));
+                std::wstring current_txt;
+                (void)get_window_text(hexedit, current_txt);
+                if(current_txt != expected) {
+                    SetWindowTextW(hexedit, expected.c_str());
                 }
             } break;
             }

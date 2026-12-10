@@ -58,7 +58,7 @@ namespace imageview::image
             if(x >= width || y >= height) {
                 return HRESULT_FROM_WIN32(ERROR_BAD_ARGUMENTS);
             }
-            pixel = pixels + row_pitch * y + x * 4llu;
+            pixel = pixels + static_cast<size_t>(row_pitch) * y + static_cast<size_t>(x) * 4;
             return S_OK;
         }
     };
@@ -138,6 +138,7 @@ namespace imageview::image
         // what to do with EXIF orientation - copied from settings by the UI thread when the
         // image_file is created, so decode() (on a worker thread) doesn't read settings
         exif_option rotation_option{ static_cast<exif_option>(1) };    // exif_option_apply
+        uint64 load_generation{ 0 };                                   // invalidated if rotation_option changes mid-load
 
         // dimensions of the image in the file (after EXIF orientation), img may be smaller if
         // the image was too big to keep at full resolution (see downscaled_on_load)

@@ -108,7 +108,7 @@ BEGIN
     IDS_SelectFile          "Select file"
     IDS_SETTING_TYPE_BOOL   "Boolean"
     IDS_SETTING_TYPE_COLOR  "Color"
-    IDD_DIALOG_SETTINGS_MAIN "Settings"
+    IDD_DIALOG_SETTINGS_SETTINGS "Settings"
     IDD_DIALOG_SETTINGS_HOTKEYS "Hotkeys"
     IDD_DIALOG_SETTINGS_ABOUT "About"
     IDD_DIALOG_SETTINGS_EXPLORER "Explorer"
@@ -299,96 +299,6 @@ END
 
 
 /////////////////////////////////////////////////////////////////////////////
-// French (Neutral) resources
-
-#if !defined(AFX_RESOURCE_DLL) || defined(AFX_TARG_FRA)
-LANGUAGE LANG_FRENCH, SUBLANG_NEUTRAL
-#pragma code_page(1252)
-
-/////////////////////////////////////////////////////////////////////////////
-//
-// Menu
-//
-
-IDR_MENU_POPUP MENU
-BEGIN
-    POPUP "Popup"
-    BEGIN
-        POPUP "Le File"
-        BEGIN
-            MENUITEM "Open",                        ID_FILE_OPEN
-            POPUP "Open recent"
-            BEGIN
-                MENUITEM "Open file",                   ID_RECENT_DUMMY, GRAYED
-            END
-            MENUITEM "Save",                        ID_FILE_SAVE
-            MENUITEM "Next",                        ID_FILE_NEXT
-            MENUITEM "Previous",                    ID_FILE_PREV
-        END
-        MENUITEM SEPARATOR
-        POPUP "Zoom"
-        BEGIN
-            MENUITEM "1:1",                         ID_ZOOM_1
-            MENUITEM "Fit to window",               ID_ZOOM_FIT
-            MENUITEM "Shrink to fit",               ID_ZOOM_SHRINKTOFIT
-            MENUITEM "Selection",                   ID_ZOOM_SELECTION
-            MENUITEM "Center",                      ID_ZOOM_CENTER
-            MENUITEM "Reset",                       ID_ZOOM_RESET
-        END
-        POPUP "View"
-        BEGIN
-            MENUITEM "Fullscreen",                  ID_VIEW_FULLSCREEN
-            MENUITEM "Alpha",                       ID_VIEW_ALPHA
-            MENUITEM "Set background color",        ID_VIEW_SETBACKGROUNDCOLOR
-            MENUITEM "Set border color",            ID_VIEW_SETBORDERCOLOR
-            MENUITEM "Cycle grid size",             ID_VIEW_GRIDSIZE
-            MENUITEM "Fixed grid",                  ID_VIEW_FIXEDGRID
-        END
-        POPUP "Transform"
-        BEGIN
-            MENUITEM "Rotate clockwise",            ID_ROTATE_CLOCKWISE
-            MENUITEM "Rotate counter clockwise",    ID_ROTATE_COUNTER_CLOCKWISE
-            MENUITEM "Flip Horizontal",             ID_FLIP_HORIZONTAL
-            MENUITEM "Flip Vertical",               ID_FLIP_VERTICAL
-            MENUITEM "Reset",                       ID_RESET_TRANSFORM
-        END
-        POPUP "Select"
-        BEGIN
-            MENUITEM "All",                         ID_SELECT_ALL
-            MENUITEM "None",                        ID_SELECT_NONE
-            MENUITEM "Crop",                        ID_SELECT_CROP
-        END
-        MENUITEM SEPARATOR
-        MENUITEM "Copy",                        ID_COPY
-        MENUITEM "Paste",                       ID_PASTE
-        MENUITEM SEPARATOR
-        MENUITEM "Settings",                    ID_FILE_SETTINGS
-        MENUITEM "Exit",                        ID_EXIT
-    END
-END
-
-
-/////////////////////////////////////////////////////////////////////////////
-//
-// String Table
-//
-
-STRINGTABLE
-BEGIN
-    IDS_AppName             "ImageVieweur"
-    IDS_OldCpu              "Votre ordinateur est trop vieux pour exécuter ImageVieweur"
-END
-
-STRINGTABLE
-BEGIN
-    IDS_SelectFile          "Choisir le dossier"
-END
-
-#endif    // French (Neutral) resources
-/////////////////////////////////////////////////////////////////////////////
-
-
-/////////////////////////////////////////////////////////////////////////////
 // English (United States) resources
 
 #if !defined(AFX_RESOURCE_DLL) || defined(AFX_TARG_ENU)
@@ -568,7 +478,7 @@ STYLE DS_CONTROL | DS_SETFONT | DS_FIXEDSYS | WS_CHILD | WS_SYSMENU
 FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
     LTEXT           "This is the name of the setting",IDC_STATIC_SETTING_NAME,6,1,80,8
-    CONTROL         "",IDC_BUTTON_SETTINGS_BACKGROUND_COLOR,"Button",BS_OWNERDRAW | WS_TABSTOP,222,0,14,12
+    CONTROL         "",IDC_BUTTON_SETTING_COLOR,"Button",BS_OWNERDRAW | WS_TABSTOP,222,0,14,12
     EDITTEXT        IDC_EDIT_SETTING_COLOR,177,0,42,12,ES_AUTOHSCROLL
     CONTROL         "",IDC_SLIDER_SETTING_COLOR,"msctls_trackbar32",TBS_BOTH | TBS_NOTICKS | WS_TABSTOP,110,1,64,11
 END

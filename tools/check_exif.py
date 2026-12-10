@@ -29,48 +29,59 @@ def pixel(png, x, y):
 
 
 def is_color(magick_pixel, rgb):
-    """magick_pixel like 'srgba(254,0,0,1)' or 'srgb(254,0,0)'"""
+    """magick_pixel like 'srgba(254,0,0,1)' or 'srgb(100%,0%,0%)'"""
     nums = magick_pixel[magick_pixel.index("(") + 1:magick_pixel.index(")")].split(",")[:3]
-    return all(abs(float(n.rstrip("%")) - c) < 40 for n, c in zip(nums, rgb))
+    vals = []
+    for n in nums:
+        n = n.strip()
+        if n.endswith("%"):
+            vals.append(float(n[:-1]) * 255.0 / 100.0)
+        else:
+            vals.append(float(n))
+    return all(abs(v - c) < 40 for v, c in zip(vals, rgb))
 
 
 def main():
     answer = None
     if "--answer" in sys.argv:
-        answer = sys.argv[sys.argv.index("--answer") + 1]
-    tmp = tempfile.mkdtemp()
+        idx = sys.argv.index("--answer")
+        if idx + 1 >= len(sys.argv):
+            print("--answer requires yes or no", file=sys.stderr)
+            return 2
+        answer = sys.argv[idx + 1]
     failures = 0
-    for o in range(1, 9):
-        path = os.path.join(REPO, "build", "test_images", "exif", f"orientation_{o}.jpg")
-        iv("load", path)
-        prompts = 0
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            d = iv("dialogs")
-            if d.get("dialogs"):
-                prompts += 1
-                if answer:
-                    iv("dialog_click", "Yes" if answer == "yes" else "No")
-                    time.sleep(0.2)
-                    continue
-                break
-            if iv("idle").get("idle"):
-                break
-            time.sleep(0.05)
-        iv("wait_idle", 5000)
-        s = iv("state")
-        f = s["current_file"]
-        r = s["view"]["current_rect"]
-        shot = os.path.join(tmp, f"o{o}.png")
-        iv("screenshot", shot)
-        # sample the centre of the top-left and bottom-right quadrants of the displayed image
-        tl = pixel(shot, int(r["x"] + r["w"] / 4), int(r["y"] + r["h"] / 4))
-        br = pixel(shot, int(r["x"] + r["w"] * 3 / 4), int(r["y"] + r["h"] * 3 / 4))
-        size = f"{s['view']['texture_width']}x{s['view']['texture_height']}"
-        ok = size == "120x80" and is_color(tl, (255, 0, 0)) and is_color(br, (255, 255, 255))
-        failures += 0 if ok else 1
-        print(f"orientation {o}: {'OK  ' if ok else 'FAIL'} size={size} top-left={tl} bottom-right={br} prompts={prompts}"
-              f" file={os.path.basename(f['filename']) if f else None}")
+    with tempfile.TemporaryDirectory() as tmp:
+        for o in range(1, 9):
+            path = os.path.join(REPO, "build", "test_images", "exif", f"orientation_{o}.jpg")
+            iv("load", path)
+            prompts = 0
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                d = iv("dialogs")
+                if d.get("dialogs"):
+                    prompts += 1
+                    if answer:
+                        iv("dialog_click", "Yes" if answer == "yes" else "No")
+                        time.sleep(0.2)
+                        continue
+                    break
+                if iv("idle").get("idle"):
+                    break
+                time.sleep(0.05)
+            iv("wait_idle", 5000)
+            s = iv("state")
+            f = s["current_file"]
+            r = s["view"]["current_rect"]
+            shot = os.path.join(tmp, f"o{o}.png")
+            iv("screenshot", shot)
+            # sample the centre of the top-left and bottom-right quadrants of the displayed image
+            tl = pixel(shot, int(r["x"] + r["w"] / 4), int(r["y"] + r["h"] / 4))
+            br = pixel(shot, int(r["x"] + r["w"] * 3 / 4), int(r["y"] + r["h"] * 3 / 4))
+            size = f"{s['view']['texture_width']}x{s['view']['texture_height']}"
+            ok = size == "120x80" and is_color(tl, (255, 0, 0)) and is_color(br, (255, 255, 255))
+            failures += 0 if ok else 1
+            print(f"orientation {o}: {'OK  ' if ok else 'FAIL'} size={size} top-left={tl} bottom-right={br} prompts={prompts}"
+                  f" file={os.path.basename(f['filename']) if f else None}")
     print("all ok" if failures == 0 else f"{failures} failed")
     return 1 if failures else 0
 

@@ -18,7 +18,7 @@ namespace
         HWND listview = GetDlgItem(hwnd, IDC_LIST_HOTKEYS);
 
         RECT listview_rect;
-        GetWindowRect(hwnd, &listview_rect);
+        GetClientRect(listview, &listview_rect);
 
         int inner_width = rect_width(listview_rect) - GetSystemMetrics(SM_CXVSCROLL);
 
@@ -83,9 +83,7 @@ namespace
 
         if(!fShow) {
             HWND listview = GetDlgItem(hwnd, IDC_LIST_HOTKEYS);
-            int selected_item_index = ListView_GetSelectionMark(listview);
-            int clear_state = 0;
-            ListView_SetItemState(listview, selected_item_index, clear_state, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_SetItemState(listview, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
         }
     }
 

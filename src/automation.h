@@ -99,6 +99,7 @@ namespace imageview::automation
 
     // start/stop the pipe server thread. `window` receives WM_AUTOMATION messages
     HRESULT start(HWND window);
+    void on_window_destroyed();
     void stop();
 
 #else
@@ -106,6 +107,12 @@ namespace imageview::automation
     inline bool enabled()
     {
         return false;
+    }
+
+    inline std::wstring const &settings_key_override()
+    {
+        static std::wstring const empty;
+        return empty;
     }
 
     inline std::wstring window_class_suffix()
@@ -124,6 +131,10 @@ namespace imageview::automation
     inline HRESULT start(HWND)
     {
         return S_FALSE;
+    }
+
+    inline void on_window_destroyed()
+    {
     }
 
     inline void stop()

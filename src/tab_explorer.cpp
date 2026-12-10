@@ -72,9 +72,20 @@ namespace
             enable_add_remove = false;
         }
 
-        EnableWindow(GetDlgItem(dlg, IDC_BUTTON_EXPLORER_ADD_FILE_TYPES), !is_installed && enable_add_remove);
-        EnableWindow(GetDlgItem(dlg, IDC_BUTTON_EXPLORER_REMOVE_FILE_TYPES), is_installed && enable_add_remove);
-        EnableWindow(GetDlgItem(dlg, IDC_BUTTON_EXPLORER_PURGE_REGISTRY), enable_add_remove);
+        auto set_enabled = [&](int id, bool enable) {
+            HWND ctl = GetDlgItem(dlg, id);
+            if(!enable && GetFocus() == ctl) {
+                HWND combo = GetDlgItem(dlg, IDC_COMBO_EXPLORER_ALL_USERS);
+                if(combo != null) {
+                    SendMessageW(GetParent(dlg), WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(combo), TRUE);
+                }
+            }
+            EnableWindow(ctl, enable);
+        };
+
+        set_enabled(IDC_BUTTON_EXPLORER_ADD_FILE_TYPES, !is_installed && enable_add_remove);
+        set_enabled(IDC_BUTTON_EXPLORER_REMOVE_FILE_TYPES, is_installed && enable_add_remove);
+        set_enabled(IDC_BUTTON_EXPLORER_PURGE_REGISTRY, enable_add_remove);
 
         ShowWindow(GetDlgItem(dlg, IDC_STATIC_EXPLORER_REQUIRES_ADMIN), show_elevate_button);
         ShowWindow(GetDlgItem(dlg, IDC_BUTTON_EXPLORER_RESTART_AS_ADMIN), show_elevate_button);
@@ -100,7 +111,9 @@ namespace
         switch(id) {
 
         case IDC_COMBO_EXPLORER_ALL_USERS: {
-            update_controls(hwnd);
+            if(codeNotify == CBN_SELCHANGE) {
+                update_controls(hwnd);
+            }
         } break;
 
         case IDC_BUTTON_EXPLORER_ADD_FILE_TYPES: {

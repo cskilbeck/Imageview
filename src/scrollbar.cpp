@@ -36,13 +36,15 @@ namespace imageview
 
     void scroll_window(scroll_pos &pos, HWND hwnd, int bar, int lines)
     {
-        SCROLLINFO si;
+        SCROLLINFO si{};
         si.cbSize = sizeof(SCROLLINFO);
         si.fMask = SIF_PAGE | SIF_POS | SIF_RANGE | SIF_TRACKPOS;
-        GetScrollInfo(hwnd, bar, &si);
-        int max_pos = si.nMax - (si.nPage - 1);
-        int page = static_cast<int>(si.nPage);
-        int line = page * 10 / 100;
+        if(!GetScrollInfo(hwnd, bar, &si)) {
+            return;
+        }
+        int const page = static_cast<int>(si.nPage);
+        int const max_pos = std::max(si.nMin, si.nMax - std::max(0, page - 1));
+        int const line = std::max(1, page * 10 / 100);
         int new_pos = std::clamp(si.nPos + line * lines, si.nMin, max_pos);
         SetScrollPos(hwnd, bar, new_pos, true);
         pos[bar] = GetScrollPos(hwnd, bar);
@@ -52,14 +54,16 @@ namespace imageview
 
     void on_scroll(scroll_pos &pos, HWND hwnd, int bar, UINT code)
     {
-        SCROLLINFO si;
+        SCROLLINFO si{};
         si.cbSize = sizeof(SCROLLINFO);
         si.fMask = SIF_PAGE | SIF_POS | SIF_RANGE | SIF_TRACKPOS;
-        GetScrollInfo(hwnd, bar, &si);
+        if(!GetScrollInfo(hwnd, bar, &si)) {
+            return;
+        }
 
-        int const max_pos = si.nMax - (si.nPage - 1);
         int const page = static_cast<int>(si.nPage);
-        int const line = page * 10 / 100;
+        int const max_pos = std::max(si.nMin, si.nMax - std::max(0, page - 1));
+        int const line = std::max(1, page * 10 / 100);
 
         int new_pos;
         switch(code) {
@@ -95,6 +99,7 @@ namespace imageview
             new_pos = si.nPos;
             break;
         }
+        new_pos = std::clamp(new_pos, si.nMin, max_pos);
         SetScrollPos(hwnd, bar, new_pos, true);
         pos[bar] = GetScrollPos(hwnd, bar);
     }

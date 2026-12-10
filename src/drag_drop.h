@@ -90,6 +90,9 @@ public:
 
     IFACEMETHODIMP DragEnter(IDataObject *pdtobj, DWORD /* grfKeyState */, POINTL pt, DWORD *pdwEffect)
     {
+        if(pdwEffect == NULL) {
+            return E_INVALIDARG;
+        }
         SetInterface(&_pdtobj, pdtobj);
 
         // we only ever read the data: never report MOVE, or the source may delete the original
@@ -119,6 +122,9 @@ public:
 
     IFACEMETHODIMP DragOver(DWORD /* grfKeyState */, POINTL pt, DWORD *pdwEffect)
     {
+        if(pdwEffect == NULL) {
+            return E_INVALIDARG;
+        }
         *pdwEffect = _effect != DROPEFFECT_NONE ? ChooseEffect(*pdwEffect) : DROPEFFECT_NONE;
         if(_pdth) {
             POINT ptT = { pt.x, pt.y };
@@ -132,14 +138,19 @@ public:
         if(_pdth) {
             _pdth->DragLeave();
         }
-        clear_drop_tip(_pdtobj);
-        SafeRelease(&_pdtobj);
+        if(_pdtobj != null) {
+            clear_drop_tip(_pdtobj);
+            SafeRelease(&_pdtobj);
+        }
         _effect = DROPEFFECT_NONE;
         return S_OK;
     }
 
     IFACEMETHODIMP Drop(IDataObject *pdtobj, DWORD grfKeyState, POINTL pt, DWORD *pdwEffect)
     {
+        if(pdwEffect == NULL) {
+            return E_INVALIDARG;
+        }
         *pdwEffect = CanAccept(pdtobj) ? ChooseEffect(*pdwEffect) : DROPEFFECT_NONE;
 
         if(_pdth) {
@@ -148,8 +159,10 @@ public:
         }
 
         // DragLeave isn't called after Drop
-        clear_drop_tip(_pdtobj);
-        SafeRelease(&_pdtobj);
+        if(_pdtobj != null) {
+            clear_drop_tip(_pdtobj);
+            SafeRelease(&_pdtobj);
+        }
         _effect = DROPEFFECT_NONE;
 
         if(*pdwEffect == DROPEFFECT_NONE) {
@@ -255,15 +268,17 @@ private:
         if(FAILED(hr)) {
             return hr;
         }
-        if(s.tymed == TYMED_HGLOBAL) {
+        if(s.tymed == TYMED_HGLOBAL && s.hGlobal != NULL) {
             wchar const *text = reinterpret_cast<wchar const *>(GlobalLock(s.hGlobal));
             if(text != NULL) {
-                // the text isn't necessarily null terminated
-                size_t max_chars = GlobalSize(s.hGlobal) / sizeof(wchar);
+                // the text isn't necessarily null terminated; cap size to avoid huge allocations
+                constexpr size_t max_drop_text_chars = 32768;
+                size_t max_chars = std::min<size_t>(GlobalSize(s.hGlobal) / sizeof(wchar), max_drop_text_chars);
                 hr = on_drop_string(std::wstring(text, wcsnlen(text, max_chars)).c_str());
                 GlobalUnlock(s.hGlobal);
             } else {
-                hr = HRESULT_FROM_WIN32(GetLastError());
+                DWORD err = GetLastError();
+                hr = err != 0 ? HRESULT_FROM_WIN32(err) : E_FAIL;
             }
         } else {
             hr = DV_E_TYMED;

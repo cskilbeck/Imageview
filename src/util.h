@@ -58,17 +58,14 @@ namespace imageview
     std::wstring localize(uint id);
     std::wstring strip_quotes(std::wstring const &s);
 
-    std::wstring unicode(std::string s);
+    std::wstring unicode(std::string_view s);
     std::wstring unicode(char const *s, size_t len);
-    std::wstring unicode(char const *s);
 
-    std::string utf8(std::wstring s);
+    std::string utf8(std::wstring_view s);
     std::string utf8(wchar const *s, size_t len);
-    std::string utf8(wchar const *s);
 
-    std::string ascii(std::wstring s);
+    std::string ascii(std::wstring_view s);
     std::string ascii(wchar const *s, size_t len);
-    std::string ascii(wchar const *s);
 
     std::wstring hex_string_from_bytes(byte const *data, size_t len);
 
@@ -90,13 +87,29 @@ namespace imageview
         return r;
     }
 
+    inline std::wstring make_uppercase(std::wstring const &str)
+    {
+        if(str.empty() || str.size() > INT_MAX) {
+            return str;
+        }
+        int len = static_cast<int>(str.size());
+        std::wstring r(str.size(), L'\0');
+        int got = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, str.data(), len, r.data(), len, null, null, 0);
+        if(got != len) {
+            return str;
+        }
+        return r;
+    }
+
     template <typename T> T make_lowercase(T const &str)
     {
-        std::locale l("");
         T r;
         r.reserve(str.size());
         for(auto c : str) {
-            r.push_back(static_cast<decltype(c)>(std::tolower(c, l)));
+            if(c >= 'A' && c <= 'Z') {
+                c = static_cast<decltype(c)>(c - 'A' + 'a');
+            }
+            r.push_back(c);
         }
         return r;
     }
@@ -105,11 +118,13 @@ namespace imageview
 
     template <typename T> T make_uppercase(T const &str)
     {
-        std::locale l("");
         T r;
         r.reserve(str.size());
         for(auto c : str) {
-            r.push_back(static_cast<decltype(c)>(std::toupper(c, l)));
+            if(c >= 'a' && c <= 'z') {
+                c = static_cast<decltype(c)>(c - 'a' + 'A');
+            }
+            r.push_back(c);
         }
         return r;
     }
@@ -247,23 +262,25 @@ namespace imageview
 //////////////////////////////////////////////////////////////////////
 // error checking macros
 
-#define _DO_HR(x, y)                                       \
+#define _DO_HR_2(x, y)                                     \
     do {                                                   \
         HRESULT hr##y = (x);                               \
         if(FAILED(hr##y)) {                                \
             return imageview::log_win32_error(L#x, hr##y); \
         }                                                  \
     } while(false)
+#define _DO_HR(x, y) _DO_HR_2(x, y)
 
-#define _DO_LSTATUS(x, y)                                  \
+#define _DO_LSTATUS_2(x, y)                                \
     do {                                                   \
         LSTATUS ls##y = (x);                               \
         if(ls##y != ERROR_SUCCESS) {                       \
             return imageview::log_win32_error(L#x, ls##y); \
         }                                                  \
     } while(false)
+#define _DO_LSTATUS(x, y) _DO_LSTATUS_2(x, y)
 
-#define _DO_BOOL(x, y)                                      \
+#define _DO_BOOL_2(x, y)                                    \
     do {                                                    \
         bool hr##y = (x);                                   \
         if(!(hr##y)) {                                      \
@@ -271,8 +288,9 @@ namespace imageview
             return imageview::log_win32_error(L#x, gle##y); \
         }                                                   \
     } while(false)
+#define _DO_BOOL(x, y) _DO_BOOL_2(x, y)
 
-#define _DO_NULL(x, y)                                      \
+#define _DO_NULL_2(x, y)                                    \
     do {                                                    \
         auto hr##y = (x);                                   \
         if(hr##y == (decltype(hr##y))null) {                \
@@ -280,6 +298,7 @@ namespace imageview
             return imageview::log_win32_error(L#x, gle##y); \
         }                                                   \
     } while(false)
+#define _DO_NULL(x, y) _DO_NULL_2(x, y)
 
 // if(FAILED(x)) { return hresult; }
 #define CHK_HR(x) _DO_HR(x, __COUNTER__)
@@ -311,13 +330,18 @@ template <class T> void SafeRelease(T **ppT)
 
 template <class T> HRESULT SetInterface(T **ppT, IUnknown *punk)
 {
-    SafeRelease(ppT);
-
     if(punk == null) {
+        SafeRelease(ppT);
         return E_NOINTERFACE;
     }
 
-    return punk->QueryInterface(ppT);
+    T *temp = null;
+    HRESULT hr = punk->QueryInterface(&temp);
+    SafeRelease(ppT);
+    if(SUCCEEDED(hr)) {
+        *ppT = temp;
+    }
+    return hr;
 }
 
 //////////////////////////////////////////////////////////////////////

@@ -18,7 +18,8 @@ INSET = 2.5          # source pixels shaved off the edge (the anti-aliased rim i
 FILL = 0.94          # fraction of the icon the square occupies
 THRESHOLD = 0.45     # saturation threshold for "inside the square"
 
-rgb = np.asarray(Image.open(SRC).convert("RGB")).astype(np.float64)
+with Image.open(SRC) as src_im:
+    rgb = np.asarray(src_im.convert("RGB")).astype(np.float64)
 H, W, _ = rgb.shape
 mx = rgb.max(2)
 sat = (mx - rgb.min(2)) / np.maximum(mx, 1)
@@ -105,7 +106,8 @@ header = struct.pack("<HHH", 0, 1, len(SIZES))
 for s, blob in zip(SIZES, blobs):
     header += struct.pack("<BBBBHHII", s % 256, s % 256, 0, 0, 1, 32, len(blob), offset)
     offset += len(blob)
-open(OUT, "wb").write(header + b"".join(blobs))
+with open(OUT, "wb") as f:
+    f.write(header + b"".join(blobs))
 print(f"wrote {OUT}: {', '.join(map(str, SIZES))} ({offset} bytes)")
 
 # preview: every size on light and dark backgrounds, small ones also at 4x nearest

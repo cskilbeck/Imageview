@@ -2,6 +2,7 @@
 // Test automation server - see automation.h
 
 #include "pch.h"
+#include <sddl.h>
 
 //////////////////////////////////////////////////////////////////////
 // JSON helpers (always compiled, they're tiny)
@@ -267,22 +268,80 @@ namespace
     //////////////////////////////////////////////////////////////////////
     // server state
 
-    HWND target_window{ null };
+    std::atomic<HWND> target_window{ null };
     HANDLE stop_event{ null };
     std::thread server_thread;
     DWORD ui_timeout_ms{ 10000 };
+
+    //////////////////////////////////////////////////////////////////////
+    // validate non-negative integer automation arguments
+
+    bool parse_uint64_arg(std::wstring const &s, uint64 &out, uint64 max_val)
+    {
+        if(s.empty() || s[0] < L'0' || s[0] > L'9') {
+            return false;
+        }
+        wchar_t *end = null;
+        errno = 0;
+        unsigned long long v = wcstoull(s.c_str(), &end, 10);
+        if(errno == ERANGE || end == s.c_str() || *end != L'\0' || v > max_val) {
+            return false;
+        }
+        out = static_cast<uint64>(v);
+        return true;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // create a protected DACL granting GENERIC_ALL only to the current user
+
+    bool build_current_user_sd(PSECURITY_DESCRIPTOR &sd)
+    {
+        sd = null;
+        HANDLE token = null;
+        if(!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+            return false;
+        }
+        DEFER(CloseHandle(token));
+
+        DWORD needed = 0;
+        GetTokenInformation(token, TokenUser, null, 0, &needed);
+        if(needed == 0) {
+            return false;
+        }
+        std::vector<byte> buf(needed);
+        if(!GetTokenInformation(token, TokenUser, buf.data(), needed, &needed)) {
+            return false;
+        }
+        auto *user = reinterpret_cast<TOKEN_USER const *>(buf.data());
+
+        LPWSTR sid_str = null;
+        if(!ConvertSidToStringSidW(user->User.Sid, &sid_str)) {
+            return false;
+        }
+        DEFER(LocalFree(sid_str));
+
+        // D:P = protected DACL (blocks inherited ACEs); GA only for current user SID
+        std::wstring sddl = std::format(L"D:P(A;;GA;;;{})", sid_str);
+        return ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, null) != 0;
+    }
 
     //////////////////////////////////////////////////////////////////////
     // run a request on the UI thread
 
     bool send_to_ui(std::vector<std::wstring> const &args, std::string &response, DWORD timeout_ms)
     {
+        HWND hwnd = target_window.load(std::memory_order_acquire);
+        if(hwnd == null || !IsWindow(hwnd)) {
+            response = error_response("window closed");
+            return false;
+        }
+
         auto *req = new request_t();
         req->args = args;
 
         DWORD_PTR result = 0;
         LRESULT sent = SendMessageTimeoutW(
-            target_window, app::WM_AUTOMATION, 0, reinterpret_cast<LPARAM>(req), SMTO_NORMAL, timeout_ms, &result);
+            hwnd, app::WM_AUTOMATION, 0, reinterpret_cast<LPARAM>(req), SMTO_NORMAL, timeout_ms, &result);
 
         if(sent != 0 && result == 1) {
             // UI thread handled it and released its reference
@@ -292,12 +351,16 @@ namespace
         }
         DWORD err = GetLastError();
         if(sent == 0) {
-            // timed out (or window gone) - the UI thread may still process it later
-            // and will release its own reference when it does
-            response = error_response(err == ERROR_TIMEOUT || err == 0
-                                          ? std::string("ui_timeout: UI thread did not respond")
-                                          : std::format("SendMessageTimeout failed ({})", err));
-            req->release();
+            if(err == ERROR_TIMEOUT || err == 0) {
+                // timed out: UI thread may still process it later and release its own reference
+                response = error_response("ui_timeout: UI thread did not respond");
+                req->release();
+            } else {
+                // message was not delivered (e.g. window destroyed): release both references
+                response = error_response(std::format("SendMessageTimeout failed ({})", err));
+                req->release();
+                req->release();
+            }
             return false;
         }
         // delivered but not handled, nobody else has a reference
@@ -429,6 +492,34 @@ namespace
         std::vector<std::pair<int, std::wstring>> buttons;
     };
 
+    bool get_window_text_timeout(HWND hwnd, std::wstring &out, DWORD timeout_ms = 500)
+    {
+        DWORD_PTR len = 0;
+        if(!SendMessageTimeoutW(hwnd, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, timeout_ms, &len)) {
+            out.clear();
+            return false;
+        }
+        if(len == 0) {
+            out.clear();
+            return true;
+        }
+        len = std::min<DWORD_PTR>(len, 65536);
+        out.resize(static_cast<size_t>(len) + 1);
+        DWORD_PTR copied = 0;
+        if(!SendMessageTimeoutW(hwnd,
+                                WM_GETTEXT,
+                                static_cast<WPARAM>(out.size()),
+                                reinterpret_cast<LPARAM>(out.data()),
+                                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                                timeout_ms,
+                                &copied)) {
+            out.clear();
+            return false;
+        }
+        out.resize(std::min<size_t>(static_cast<size_t>(copied), static_cast<size_t>(len)));
+        return true;
+    }
+
     std::vector<dialog_info_t> find_dialogs()
     {
         std::vector<dialog_info_t> result;
@@ -448,7 +539,7 @@ namespace
                 auto *out = reinterpret_cast<std::vector<dialog_info_t> *>(lp);
                 dialog_info_t d{};
                 d.hwnd = hwnd;
-                (void)get_window_text(hwnd, d.title);
+                (void)get_window_text_timeout(hwnd, d.title);
 
                 EnumChildWindows(
                     hwnd,
@@ -457,12 +548,7 @@ namespace
                         wchar_t ccls[64]{};
                         GetClassNameW(child, ccls, _countof(ccls));
                         std::wstring text;
-                        int len = GetWindowTextLengthW(child);
-                        if(len > 0) {
-                            text.resize(static_cast<size_t>(len) + 1);
-                            GetWindowTextW(child, text.data(), len + 1);
-                            text.resize(static_cast<size_t>(len));
-                        }
+                        (void)get_window_text_timeout(child, text);
                         if(_wcsicmp(ccls, L"Button") == 0) {
                             di->buttons.emplace_back(GetDlgCtrlID(child), text);
                         } else if(_wcsicmp(ccls, L"Static") == 0 && !text.empty()) {
@@ -524,9 +610,9 @@ namespace
             return error_response("usage: dialog_click <button id|text> [dialog index]");
         }
         auto dialogs = find_dialogs();
-        size_t index = 0;
-        if(args.size() > 2) {
-            index = static_cast<size_t>(_wtoi(args[2].c_str()));
+        uint64 index = 0;
+        if(args.size() > 2 && !parse_uint64_arg(args[2], index, dialogs.size())) {
+            return error_response("invalid dialog index");
         }
         if(index >= dialogs.size()) {
             return error_response(std::format("no dialog at index {} ({} open)", index, dialogs.size()));
@@ -563,13 +649,13 @@ namespace
     {
         // log [since_seq] [max_lines] [filter]
         uint64 since = 0;
-        size_t max_count = 200;
+        uint64 max_count = 200;
         std::wstring filter;
-        if(args.size() > 1) {
-            since = _wcstoui64(args[1].c_str(), null, 10);
+        if(args.size() > 1 && !args[1].empty() && !parse_uint64_arg(args[1], since, UINT64_MAX)) {
+            return error_response("invalid since_seq");
         }
-        if(args.size() > 2) {
-            max_count = static_cast<size_t>(_wtoi(args[2].c_str()));
+        if(args.size() > 2 && !args[2].empty() && !parse_uint64_arg(args[2], max_count, max_log_lines)) {
+            return error_response("invalid max_lines");
         }
         if(args.size() > 3) {
             filter = args[3];
@@ -598,9 +684,9 @@ namespace
 
     std::string wait_idle(std::vector<std::wstring> const &args)
     {
-        DWORD timeout = 10000;
-        if(args.size() > 1) {
-            timeout = static_cast<DWORD>(_wtoi(args[1].c_str()));
+        uint64 timeout = 10000;
+        if(args.size() > 1 && !parse_uint64_arg(args[1], timeout, 300000)) {
+            return error_response("invalid wait_idle timeout (expected 0..300000 ms)");
         }
         ULONGLONG start = GetTickCount64();
         std::string last;
@@ -723,17 +809,27 @@ namespace
         }
         if(cmd == L"set_timeout") {
             if(args.size() > 1) {
-                ui_timeout_ms = static_cast<DWORD>(_wtoi(args[1].c_str()));
+                uint64 ms = 0;
+                if(!parse_uint64_arg(args[1], ms, 300000) || ms == 0) {
+                    return error_response("invalid timeout (expected 1..300000 ms)");
+                }
+                ui_timeout_ms = static_cast<DWORD>(ms);
             }
             return ok_response(json_object{}.add("timeout_ms", static_cast<uint32>(ui_timeout_ms)));
         }
         if(cmd == L"quit") {
-            PostMessageW(target_window, WM_CLOSE, 0, 0);
+            HWND hwnd = target_window.load(std::memory_order_acquire);
+            if(hwnd != null) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
             return ok_response();
         }
         if(cmd == L"cancel_mode") {
             // dismisses an open popup menu (and releases capture) without needing the UI thread
-            PostMessageW(target_window, WM_CANCELMODE, 0, 0);
+            HWND hwnd = target_window.load(std::memory_order_acquire);
+            if(hwnd != null) {
+                PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
+            }
             return ok_response();
         }
 
@@ -756,10 +852,10 @@ namespace
     {
         HANDLE handles[2] = { ov.hEvent, stop_event };
         DWORD w = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-        if(w == WAIT_OBJECT_0 + 1) {
+        if(w != WAIT_OBJECT_0) {
             CancelIoEx(pipe, &ov);
             GetOverlappedResult(pipe, &ov, &transferred, TRUE);
-            return io_result::stopped;
+            return (w == WAIT_OBJECT_0 + 1) ? io_result::stopped : io_result::failed;
         }
         if(!GetOverlappedResult(pipe, &ov, &transferred, FALSE)) {
             return io_result::failed;
@@ -801,9 +897,6 @@ namespace
             }
             start = tab + 1;
         }
-        while(!args.empty() && args.back().empty()) {
-            args.pop_back();
-        }
         return args;
     }
 
@@ -820,35 +913,38 @@ namespace
         }
         DEFER(CloseHandle(ov_event));
 
-        bool first_instance = true;
+        PSECURITY_DESCRIPTOR sd = null;
+        if(!build_current_user_sd(sd)) {
+            LOG_ERROR(L"Automation: failed to build pipe security descriptor");
+            return;
+        }
+        DEFER(LocalFree(sd));
+
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = sd;
+        sa.bInheritHandle = FALSE;
+
+        // Create the pipe once with FILE_FLAG_FIRST_PIPE_INSTANCE and reuse it across clients
+        // so there is never a gap where another process can squat on the pipe name
+        HANDLE pipe = CreateNamedPipeW(env().pipe_name.c_str(),
+                                       PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                       PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                                       1,
+                                       65536,
+                                       65536,
+                                       0,
+                                       &sa);
+        if(pipe == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            LOG_ERROR(L"Automation: CreateNamedPipe({}) failed: {}", env().pipe_name, windows_error_message(err));
+            return;
+        }
+        DEFER(CloseHandle(pipe));
+
+        size_t constexpr max_pending_bytes = 1024 * 1024;
 
         while(WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
-
-            DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
-            if(first_instance) {
-                open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
-            }
-            HANDLE pipe = CreateNamedPipeW(env().pipe_name.c_str(),
-                                           open_mode,
-                                           PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                                           1,
-                                           65536,
-                                           65536,
-                                           0,
-                                           null);
-            if(pipe == INVALID_HANDLE_VALUE) {
-                DWORD err = GetLastError();
-                LOG_ERROR(L"Automation: CreateNamedPipe({}) failed: {}",
-                          env().pipe_name,
-                          windows_error_message(err));
-                if(first_instance) {
-                    return;    // another instance owns this pipe name
-                }
-                WaitForSingleObject(stop_event, 1000);
-                continue;
-            }
-            first_instance = false;
-            DEFER(CloseHandle(pipe));
 
             OVERLAPPED ov{};
             ov.hEvent = ov_event;
@@ -861,7 +957,7 @@ namespace
                 if(err == ERROR_PIPE_CONNECTED) {
                     connected = true;
                 } else if(err == ERROR_IO_PENDING) {
-                    DWORD dummy;
+                    DWORD dummy = 0;
                     io_result r = wait_io(pipe, ov, dummy);
                     if(r == io_result::stopped) {
                         break;
@@ -875,6 +971,7 @@ namespace
 
             // serve requests until the client disconnects
             std::string pending;
+            size_t scan_pos = 0;
             char buffer[4096];
             bool client_alive = true;
 
@@ -892,12 +989,18 @@ namespace
                 if(r != io_result::ok || got == 0) {
                     break;
                 }
+                if(pending.size() + got > max_pending_bytes) {
+                    LOG_WARN(L"Automation: client exceeded {} byte line limit, disconnecting", max_pending_bytes);
+                    break;
+                }
                 pending.append(buffer, got);
 
-                size_t nl;
-                while((nl = pending.find('\n')) != std::string::npos) {
-                    std::string line = pending.substr(0, nl);
-                    pending.erase(0, nl + 1);
+                size_t line_start = 0;
+                size_t nl = 0;
+                while((nl = pending.find('\n', scan_pos)) != std::string::npos) {
+                    std::string line = pending.substr(line_start, nl - line_start);
+                    line_start = nl + 1;
+                    scan_pos = line_start;
                     if(!line.empty() && line.back() == '\r') {
                         line.pop_back();
                     }
@@ -916,7 +1019,12 @@ namespace
                         break;
                     }
                 }
+                if(line_start > 0) {
+                    pending.erase(0, line_start);
+                }
+                scan_pos = pending.size();
             }
+            FlushFileBuffers(pipe);
             DisconnectNamedPipe(pipe);
         }
         LOG_INFO(L"Automation server exit");
@@ -982,7 +1090,7 @@ namespace imageview::automation
     void capture_log()
     {
         if(enabled()) {
-            logger::log_hook = capture_log_line;
+            logger::log_hook.store(capture_log_line, std::memory_order_release);
 
             // tests read the log, give them everything (release builds default to info)
             logger::set_level(logger::level::debug);
@@ -999,8 +1107,8 @@ namespace imageview::automation
         if(server_thread.joinable()) {
             return S_FALSE;
         }
-        logger::log_hook = capture_log_line;
-        target_window = window;
+        logger::log_hook.store(capture_log_line, std::memory_order_release);
+        target_window.store(window, std::memory_order_release);
         CHK_NULL(stop_event = CreateEventW(null, TRUE, FALSE, null));
         server_thread = std::thread(server_function);
         return S_OK;
@@ -1008,15 +1116,23 @@ namespace imageview::automation
 
     //////////////////////////////////////////////////////////////////////
 
+    void on_window_destroyed()
+    {
+        target_window.store(null, std::memory_order_release);
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
     void stop()
     {
+        target_window.store(null, std::memory_order_release);
         if(server_thread.joinable()) {
             SetEvent(stop_event);
             server_thread.join();
             CloseHandle(stop_event);
             stop_event = null;
         }
-        logger::log_hook = nullptr;
+        logger::log_hook.store(nullptr, std::memory_order_release);
     }
 }
 

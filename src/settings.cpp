@@ -49,6 +49,11 @@ namespace
             }
             CHK_LSTATUS(status);
 
+            constexpr DWORD max_registry_string_bytes = 64 * 1024;
+            if(cbsize > max_registry_string_bytes) {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+
             result.resize(cbsize / sizeof(wchar) + 1);
             cbsize = static_cast<DWORD>(result.size() * sizeof(wchar));
 
@@ -109,7 +114,6 @@ namespace
             return S_OK;
         }
         CHK_LSTATUS(status);
-        CHK_LSTATUS(RegDeleteKeyW(HKEY_CURRENT_USER, path.c_str()));
         return S_OK;
     }
 
@@ -145,10 +149,18 @@ namespace
 
     HRESULT parse_uint(std::wstring const &value, uint &setting)
     {
-        wchar *ep;
-        uint x = std::wcstoul(value.c_str(), &ep, 10);
-        if(ep != value.c_str() && *ep == 0) {
-            setting = x;
+        wchar const *s = value.c_str();
+        while(*s == L' ' || *s == L'\t' || *s == L'\r' || *s == L'\n') {
+            ++s;
+        }
+        if(*s == 0 || *s == L'-') {
+            return E_INVALIDARG;
+        }
+        errno = 0;
+        wchar *ep = null;
+        unsigned long x = std::wcstoul(s, &ep, 10);
+        if(errno != ERANGE && ep != s && *ep == 0 && x <= UINT_MAX) {
+            setting = static_cast<uint>(x);
             return S_OK;
         }
         return E_INVALIDARG;
@@ -158,10 +170,11 @@ namespace
 
     HRESULT parse_int(std::wstring const &value, int &setting)
     {
-        wchar *ep;
-        int x = std::wcstol(value.c_str(), &ep, 10);
-        if(ep != value.c_str() && *ep == 0) {
-            setting = x;
+        errno = 0;
+        wchar *ep = null;
+        long x = std::wcstol(value.c_str(), &ep, 10);
+        if(errno != ERANGE && ep != value.c_str() && *ep == 0) {
+            setting = static_cast<int>(x);
             return S_OK;
         }
         return E_INVALIDARG;
@@ -184,7 +197,11 @@ namespace
 
     HRESULT parse_color24(std::wstring const &value, settings_t::color_t &setting)
     {
+        if(value.size() != 6) {
+            return E_INVALIDARG;
+        }
         CHK_HR(color_from_string(value.c_str(), setting));
+        setting |= 0xff000000;
         return S_OK;
     }
 
@@ -362,6 +379,8 @@ namespace imageview
 
     HRESULT settings_t::load()
     {
+        *this = default_settings;
+
         reg_key_t key;
         LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, registry_key().c_str(), 0, KEY_READ, &key.hk);
         if(status == ERROR_FILE_NOT_FOUND) {
@@ -421,7 +440,7 @@ namespace imageview
     //////////////////////////////////////////////////////////////////////
     // fix up values which parse ok but aren't usable
 
-    void settings_t::sanitize()
+    void settings_t::sanitize(bool check_window_placement)
     {
         // checkerboard size is shifted by this, UI cycles it through 0..7
         if(grid_multiplier > 7) {
@@ -429,11 +448,15 @@ namespace imageview
         }
 
         // window placement comes from the registry as raw bytes
-        window_placement.length = sizeof(WINDOWPLACEMENT);
-        RECT const &r = window_placement.rcNormalPosition;
-        if(r.right <= r.left || r.bottom <= r.top || r.right - r.left > 32768 || r.bottom - r.top > 32768) {
-            window_placement.rcNormalPosition = {};
-            first_run = true;    // so the default size and position are used
+        if(check_window_placement) {
+            window_placement.length = sizeof(WINDOWPLACEMENT);
+            RECT const &r = window_placement.rcNormalPosition;
+            int64 w = static_cast<int64>(r.right) - static_cast<int64>(r.left);
+            int64 h = static_cast<int64>(r.bottom) - static_cast<int64>(r.top);
+            if(w <= 0 || h <= 0 || w > 32768 || h > 32768) {
+                window_placement.rcNormalPosition = {};
+                first_run = true;    // so the default size and position are used
+            }
         }
     }
 
@@ -522,13 +545,13 @@ namespace imageview
     {
 #include "settings_reset_decls.h"
 
-#define SET_SETTING_PARSE(name, parse_expr)               \
-    if(_wcsicmp(setting_name.c_str(), L#name) == 0) {     \
-        auto tmp = name;                                  \
-        CHK_HR(parse_expr);                               \
-        name = tmp;                                       \
-        sanitize();                                       \
-        return S_OK;                                      \
+#define SET_SETTING_PARSE(name, parse_expr)                                          \
+    if(_wcsicmp(setting_name.c_str(), L#name) == 0) {                                \
+        auto tmp = name;                                                             \
+        CHK_HR(parse_expr);                                                          \
+        name = tmp;                                                                  \
+        sanitize(_wcsicmp(setting_name.c_str(), L"window_placement") == 0);          \
+        return S_OK;                                                                 \
     }
 
 #define SET_SETTING(name, type) SET_SETTING_PARSE(name, parse_##type(new_value, tmp))

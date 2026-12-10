@@ -22,16 +22,16 @@ namespace imageview
         {
             increment_thread_count();
 
-            std::thread(
+            auto task = std::make_shared<std::function<void()>>(
+                [f = std::move(function), ... a = std::move(arguments)]() mutable { f(std::move(a)...); });
 
-                [this, function](Args... args) {
-
-                    function(args...);
-
-                    decrement_thread_count();
-                },
-                arguments...)
-                .detach();
+            std::thread([this, task = std::move(task)]() mutable {
+                {
+                    auto local = std::move(task);
+                    (*local)();
+                }    // destroy captures/args before signaling thread exit
+                decrement_thread_count();
+            }).detach();
 
             return S_OK;
         }
@@ -47,44 +47,47 @@ namespace imageview
                 return E_INVALIDARG;
             }
 
-            HANDLE msg_q_created;
-            CHK_NULL(msg_q_created = CreateEvent(null, false, false, null));
-
-            DEFER(CloseHandle(msg_q_created));
+            struct ready_state
+            {
+                std::mutex mutex;
+                std::condition_variable cv;
+                bool ready{ false };
+                uint id{ 0 };
+            };
+            auto state = std::make_shared<ready_state>();
 
             increment_thread_count();
 
-            std::thread thread = std::thread(
+            auto task = std::make_shared<std::function<void()>>(
+                [f = std::move(function), ... a = std::move(arguments)]() mutable { f(std::move(a)...); });
 
-                [this, function](HANDLE ev, Args... args) {
+            std::thread([this, state, task = std::move(task)]() mutable {
+                // calling PeekMessage causes a message queue to be created for this thread
+                MSG msg;
+                PeekMessageW(&msg, reinterpret_cast<HWND>(-1), 0, 0, PM_NOREMOVE);
 
-                    // calling PeekMessage causes a message queue to be created for this thread
-                    MSG msg;
-                    PeekMessage(&msg, (HWND)-1, 0, 0, PM_NOREMOVE);
+                // publish thread id and notify caller that the message queue exists
+                {
+                    std::lock_guard lock(state->mutex);
+                    state->id = GetCurrentThreadId();
+                    state->ready = true;
+                    state->cv.notify_all();
+                }
 
-                    // set the message_q_created event after creating the message queue
-                    SetEvent(ev);
+                // do the actual thing (and destroy captures before decrementing count)
+                {
+                    auto local = std::move(task);
+                    (*local)();
+                }
 
-                    // do the actual thing
-                    function(args...);
+                decrement_thread_count();
+            }).detach();
 
-                    // notify main thread that we're done
-                    decrement_thread_count();
-                },
-                msg_q_created,
-                arguments...);
-
-            uint id;
-            CHK_BOOL(id = GetThreadId(thread.native_handle()));
-
-            // wait for the thread to create its message queue
-            if(WaitForSingleObject(msg_q_created, INFINITE) != WAIT_OBJECT_0) {
-                return HRESULT_FROM_WIN32(GetLastError());
+            {
+                std::unique_lock lock(state->mutex);
+                state->cv.wait(lock, [&]() { return state->ready; });
+                *thread_id = state->id;
             }
-
-            thread.detach();
-
-            *thread_id = id;
 
             return S_OK;
         }
@@ -105,11 +108,12 @@ namespace imageview
 
     private:
         void increment_thread_count();
-        HRESULT decrement_thread_count();
+        void decrement_thread_count();
         void work_loop();
 
-        LONG thread_count{ 0 };
-        HANDLE thread_exit_event{ null };
+        std::mutex thread_mutex;
+        std::condition_variable thread_cv;
+        int thread_count{ 0 };
 
         struct work_item
         {

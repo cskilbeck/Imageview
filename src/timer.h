@@ -20,9 +20,12 @@ namespace imageview
         void reset()
         {
             QueryPerformanceFrequency(reinterpret_cast<LARGE_INTEGER *>(&frequency));
-
-            update();
+            if(frequency == 0) {
+                frequency = 1;
+            }
+            QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER *>(&current_time));
             first_time = current_time;
+            last_time = current_time;
         }
 
         //////////////////////////////////////////////////////////////////////
@@ -56,10 +59,10 @@ namespace imageview
 
         //////////////////////////////////////////////////////////////////////
 
-        uint64 first_time;
-        uint64 last_time;
-        uint64 current_time;
-        uint64 frequency;
+        uint64 first_time{ 0 };
+        uint64 last_time{ 0 };
+        uint64 current_time{ 0 };
+        uint64 frequency{ 1 };
     };
 
     //////////////////////////////////////////////////////////////////////

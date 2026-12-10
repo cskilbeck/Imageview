@@ -9,24 +9,23 @@
 namespace imageview::logger
 {
 #if defined(_DEBUG)
-    level log_level = level::debug;
+    std::atomic<level> log_level{ level::debug };
 #else
-    level log_level = level::info;
+    std::atomic<level> log_level{ level::info };
 #endif
 #if defined(_DEBUG)
-    bool log_to_stdout{ true };
+    std::atomic<bool> log_to_stdout{ true };
 #else
-    bool log_to_stdout{ false };
+    std::atomic<bool> log_to_stdout{ false };
 #endif
     std::mutex log_console_mutex;
 
-    void (*log_hook)(wchar_t const *line){ nullptr };
+    std::atomic<log_hook_fn> log_hook{ nullptr };
 
     //////////////////////////////////////////////////////////////////////
 
-    void forward_to_log_hook(wchar_t const *line)
+    void forward_to_log_hook(log_hook_fn hook, wchar_t const *line)
     {
-        auto hook = log_hook;
         if(hook != nullptr) {
             hook(line);
         }
@@ -34,9 +33,8 @@ namespace imageview::logger
 
     //////////////////////////////////////////////////////////////////////
 
-    void forward_to_log_hook(char const *line)
+    void forward_to_log_hook(log_hook_fn hook, char const *line)
     {
-        auto hook = log_hook;
         if(hook != nullptr) {
             int len = MultiByteToWideChar(CP_UTF8, 0, line, -1, nullptr, 0);
             if(len > 0) {
@@ -51,7 +49,7 @@ namespace imageview::logger
 
     void set_level(level const level)
     {
-        log_level = std::clamp(level, level::min, level::max);
+        log_level.store(std::clamp(level, level::min, level::max), std::memory_order_relaxed);
     }
 
     //////////////////////////////////////////////////////////////////////

@@ -198,8 +198,13 @@ namespace imageview::file
             return HRESULT_FROM_WIN32(ERROR_BAD_ARGUMENTS);
         }
 
-        HANDLE dir_handle = CreateFileW(
-            path.c_str(), GENERIC_READ, FILE_SHARE_READ, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, null);
+        HANDLE dir_handle = CreateFileW(path.c_str(),
+                                        GENERIC_READ,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        null,
+                                        OPEN_EXISTING,
+                                        FILE_FLAG_BACKUP_SEMANTICS,
+                                        null);
 
         if(dir_handle == INVALID_HANDLE_VALUE) {
             return HRESULT_FROM_WIN32(GetLastError());
@@ -250,20 +255,19 @@ namespace imageview::file
             while(true) {
 
 #if SLOW_THINGS_DOWN    // artifically slow down folder scanning
-                DWORD x = WaitForSingleObject(cancel_event, (std::rand() % 200) + 200);
-                if(x == WAIT_OBJECT_0) {
+                if(cancel_event != null && WaitForSingleObject(cancel_event, (std::rand() % 200) + 200) == WAIT_OBJECT_0) {
                     return E_ABORT;
                 }
 #endif
                 // scan folder can be cancelled
-                if(WaitForSingleObject(cancel_event, 0) == WAIT_OBJECT_0) {
+                if(cancel_event != null && WaitForSingleObject(cancel_event, 0) == WAIT_OBJECT_0) {
                     return E_ABORT;
                 }
 
-                // if it's a normal file
+                // if it's a normal file (allow FILE_ATTRIBUTE_OFFLINE so OneDrive Files On-Demand placeholders are navigable)
 
-                if((f->FileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_VIRTUAL |
-                                         FILE_ATTRIBUTE_OFFLINE)) == 0) {
+                if((f->FileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_VIRTUAL)) ==
+                   0) {
 
                     std::wstring filename = std::wstring(f->FileName, f->FileNameLength / sizeof(wchar));
 
@@ -331,11 +335,48 @@ namespace imageview::file
     BOOL exists(std::wstring const &name)
     {
         DWORD x = GetFileAttributesW(name.c_str());
-        DWORD const not_file = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_OFFLINE;
+        DWORD const not_file = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE;
         return x != INVALID_FILE_ATTRIBUTES && ((x & not_file) == 0);
     }
 
     //////////////////////////////////////////////////////////////////////
+
+    bool is_root_path(std::wstring const &s)
+    {
+        if(s.empty() || (s.back() != L'\\' && s.back() != L'/')) {
+            return false;
+        }
+        // "\" or "/"
+        if(s.size() == 1) {
+            return true;
+        }
+        // "C:\"
+        if(s.size() == 3 && iswalpha(s[0]) && s[1] == L':') {
+            return true;
+        }
+        // "\\?\C:\" or "\\.\C:\"
+        if(s.size() == 7 && (s.starts_with(L"\\\\?\\") || s.starts_with(L"\\\\.\\")) && iswalpha(s[4]) &&
+           s[5] == L':') {
+            return true;
+        }
+        // "\\?\UNC\server\share\"
+        if(s.size() > 8 && _wcsnicmp(s.c_str(), L"\\\\?\\UNC\\", 8) == 0) {
+            size_t sep = s.find_first_of(L"\\/", 8);
+            if(sep != std::wstring::npos && sep > 8 && sep + 1 < s.size() - 1) {
+                return s.find_first_of(L"\\/", sep + 1) == s.size() - 1;
+            }
+            return false;
+        }
+        // "\\server\share\"
+        if(s.size() > 2 && (s[0] == L'\\' || s[0] == L'/') && (s[1] == L'\\' || s[1] == L'/') && s[2] != L'?' &&
+           s[2] != L'.') {
+            size_t sep = s.find_first_of(L"\\/", 2);
+            if(sep != std::wstring::npos && sep > 2 && sep + 1 < s.size() - 1) {
+                return s.find_first_of(L"\\/", sep + 1) == s.size() - 1;
+            }
+        }
+        return false;
+    }
 
     HRESULT get_path(std::wstring const &filename, std::wstring &path)
     {
@@ -344,10 +385,23 @@ namespace imageview::file
         path = p.drive + p.directory;
         if(path.empty()) {
             path = L".";
-        } else if(path.back() == '\\') {
+        } else if((path.back() == L'\\' || path.back() == L'/') && !is_root_path(path)) {
             path.pop_back();
         }
         return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
+    std::wstring join_path(std::wstring const &dir, std::wstring const &name)
+    {
+        if(dir.empty()) {
+            return name;
+        }
+        if(dir.back() == L'\\' || dir.back() == L'/') {
+            return dir + name;
+        }
+        return dir + L"\\" + name;
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -384,17 +438,20 @@ namespace imageview::file
 
     HRESULT get_full_path(std::wstring const &filename, std::wstring &fullpath)
     {
-        wchar dummy;
-        uint size = GetFullPathNameW(filename.c_str(), 1, &dummy, null);
+        DWORD size = GetFullPathNameW(filename.c_str(), 0, null, null);
         if(size == 0) {
             return HRESULT_FROM_WIN32(GetLastError());
         }
-        fullpath.resize(size);
-        size = GetFullPathNameW(filename.c_str(), size, &fullpath[0], null);
-        if(size == 0) {
+        std::wstring buf(size, L'\0');
+        DWORD got = GetFullPathNameW(filename.c_str(), size, buf.data(), null);
+        if(got == 0) {
             return HRESULT_FROM_WIN32(GetLastError());
         }
-        fullpath.pop_back();    // remove null-termination
+        if(got >= size) {
+            return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+        }
+        buf.resize(got);
+        fullpath = std::move(buf);
         return S_OK;
     }
 
@@ -416,8 +473,13 @@ namespace imageview::file
             return HRESULT_FROM_WIN32(ERROR_BAD_ARGUMENTS);
         }
 
-        HANDLE file_handle = CreateFileW(
-            filename.c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, null, OPEN_EXISTING, 0, null);
+        HANDLE file_handle = CreateFileW(filename.c_str(),
+                                         GENERIC_READ | FILE_WRITE_ATTRIBUTES,
+                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         null,
+                                         OPEN_EXISTING,
+                                         0,
+                                         null);
 
         if(file_handle == INVALID_HANDLE_VALUE) {
             return HRESULT_FROM_WIN32(GetLastError());
@@ -455,18 +517,18 @@ namespace imageview::file
 
         CHK_HR(persist_file->Load(shortcut_filename.c_str(), STGM_READ));
 
-        LPITEMIDLIST item_id_list;
+        LPITEMIDLIST item_id_list = null;
         CHK_HR(shell_link->GetIDList(&item_id_list));
-
-        DEFER(CoTaskMemFree(item_id_list));
-
-        wchar target_path[MAX_PATH * 4];
-
-        if(!SHGetPathFromIDList(item_id_list, target_path)) {
+        if(item_id_list == null) {
             return E_FAIL;
         }
+        DEFER(CoTaskMemFree(item_id_list));
 
-        path = std::wstring(target_path);
+        PWSTR target_path = null;
+        CHK_HR(SHGetNameFromIDList(item_id_list, SIGDN_FILESYSPATH, &target_path));
+        DEFER(CoTaskMemFree(target_path));
+
+        path = target_path;
 
         return S_OK;
     }
@@ -481,38 +543,34 @@ namespace imageview::file
             return S_OK;
         }
 
-        // full paths first: relative paths, forward slashes
-        auto full_path = [](std::wstring const &path, std::wstring &full) -> HRESULT {
-            DWORD len = GetFullPathNameW(path.c_str(), 0, null, null);
-            if(len == 0) {
-                return HRESULT_FROM_WIN32(GetLastError());
+        auto normalize = [](std::wstring const &path, std::wstring &out) -> HRESULT {
+            std::wstring full;
+            CHK_HR(get_full_path(path, full));
+
+            PWSTR canon = null;
+            CHK_HR(PathAllocCanonicalize(full.c_str(), PATHCCH_ALLOW_LONG_PATHS, &canon));
+            DEFER(LocalFree(canon));
+
+            out = canon;
+            if(out.starts_with(L"\\\\?\\UNC\\")) {
+                out = L"\\\\" + out.substr(8);
+            } else if(out.starts_with(L"\\\\?\\")) {
+                out.erase(0, 4);
             }
-            full.resize(len);
-            len = GetFullPathNameW(path.c_str(), len, full.data(), null);
-            if(len == 0) {
-                return HRESULT_FROM_WIN32(GetLastError());
+            while(out.size() > 1 && (out.back() == L'\\' || out.back() == L'/') && !is_root_path(out)) {
+                out.pop_back();
             }
-            full.resize(len);
             return S_OK;
         };
 
-        std::wstring fa;
-        std::wstring fb;
-        CHK_HR(full_path(a, fa));
-        CHK_HR(full_path(b, fb));
+        std::wstring na;
+        std::wstring nb;
+        CHK_HR(normalize(a, na));
+        CHK_HR(normalize(b, nb));
 
-        PWSTR pa;
-        CHK_HR(PathAllocCanonicalize(fa.c_str(), PATHCCH_ALLOW_LONG_PATHS, &pa));
-        DEFER(LocalFree(pa));
-
-        PWSTR pb;
-        CHK_HR(PathAllocCanonicalize(fb.c_str(), PATHCCH_ALLOW_LONG_PATHS, &pb));
-        DEFER(LocalFree(pb));
-
-        size_t la = wcslen(pa);
-        size_t lb = wcslen(pb);
-
-        differ = (la != lb) || _wcsicmp(pa, pb) != 0;
+        differ = na.size() != nb.size() ||
+                 CompareStringOrdinal(na.data(), static_cast<int>(na.size()), nb.data(), static_cast<int>(nb.size()), TRUE) !=
+                     CSTR_EQUAL;
 
         return S_OK;
     }

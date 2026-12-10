@@ -104,6 +104,8 @@ namespace
 
             if(t->hwnd == null) {
                 imageview::display_error(L"CreateDialogParamW failed!?");
+                active_tabs.clear();
+                DestroyWindow(hwnd);
                 return false;
             }
 
@@ -113,20 +115,35 @@ namespace
 
         TabCtrl_SetCurSel(tab_ctrl, active_tab_index);
 
-        // center dialog in main window rect
+        // center dialog in main window rect (clamped to the monitor work area)
         HWND app_win = app::window;
-        if(app_win == NULL) {
-            app_win = GetDesktopWindow();
-        }
-
-        RECT parent_rect;
-        GetWindowRect(app_win, &parent_rect);
 
         RECT dlg_rect;
         GetWindowRect(hwnd, &dlg_rect);
+        int dlg_w = rect_width(dlg_rect);
+        int dlg_h = rect_height(dlg_rect);
 
-        int x = parent_rect.left + ((rect_width(parent_rect) - rect_width(dlg_rect)) / 2);
-        int y = parent_rect.top + ((rect_height(parent_rect) - rect_height(dlg_rect)) / 2);
+        HMONITOR mon = MonitorFromWindow(app_win != null ? app_win : hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{ sizeof(mi) };
+        RECT work{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+        if(mon != null && GetMonitorInfoW(mon, &mi)) {
+            work = mi.rcWork;
+        }
+
+        RECT anchor_rect = work;
+        if(app_win != null && !IsIconic(app_win) && GetWindowRect(app_win, &anchor_rect)) {
+            HMONITOR parent_mon = MonitorFromRect(&anchor_rect, MONITOR_DEFAULTTONEAREST);
+            if(parent_mon != null && GetMonitorInfoW(parent_mon, &mi)) {
+                work = mi.rcWork;
+            }
+        }
+
+        int x = anchor_rect.left + ((rect_width(anchor_rect) - dlg_w) / 2);
+        int y = anchor_rect.top + ((rect_height(anchor_rect) - dlg_h) / 2);
+        int max_x = std::max<int>(work.left, work.right - dlg_w);
+        int max_y = std::max<int>(work.top, work.bottom - dlg_h);
+        x = std::clamp<int>(x, work.left, max_x);
+        y = std::clamp<int>(y, work.top, max_y);
 
         SetWindowPos(hwnd, HWND_TOP, x, y, 0, 0, SWP_NOSIZE);
 
@@ -142,45 +159,6 @@ namespace
     int on_notify_main(HWND hwnd, int idFrom, LPNMHDR nmhdr)
     {
         switch(idFrom) {
-
-            // clicked the little arrow on the split button
-
-        case IDC_SPLIT_BUTTON_SETTINGS: {
-
-#pragma warning(suppress : 26454)
-            if(nmhdr->code == (uint)(BCN_DROPDOWN)) {
-
-                RECT rc;
-                GetWindowRect(GetDlgItem(hwnd, IDC_SPLIT_BUTTON_SETTINGS), &rc);
-                HMENU menu = LoadMenuW(app::instance, MAKEINTRESOURCEW(IDR_MENU_POPUP_SETTINGS_SPLIT_BUTTON));
-                HMENU popup = GetSubMenu(menu, 0);
-                TPMPARAMS tpm;
-                tpm.cbSize = sizeof(TPMPARAMS);
-                tpm.rcExclude = rc;
-                uint choice = TrackPopupMenuEx(popup,
-                                               TPM_LEFTALIGN | TPM_LEFTBUTTON | TPM_VERTICAL | TPM_RETURNCMD,
-                                               rc.left,
-                                               rc.bottom,
-                                               hwnd,
-                                               &tpm);
-                DestroyMenu(menu);
-
-                switch(choice) {
-
-                case ID_POPUP_SETTINGS_RESET_DEFAULT:
-                    reset_settings_to_defaults();
-                    break;
-
-                case ID_POPUP_SETTINGS_SAVE:
-                    save_current_settings();
-                    break;
-
-                case ID_POPUP_SETTINGS_LOAD_SAVED:
-                    load_saved_settings();
-                    break;
-                }
-            }
-        } break;
 
             // chose a tab
 
@@ -238,6 +216,17 @@ namespace
             on_new_settings(new_settings);
             delete new_settings;
         } break;
+
+        case WM_DESTROY: {
+            MSG m;
+            while(PeekMessageW(&m, dlg, app::WM_NEW_SETTINGS, app::WM_NEW_SETTINGS, PM_REMOVE)) {
+                delete reinterpret_cast<settings_t *>(m.lParam);
+            }
+            if(settings_dlg == dlg) {
+                settings_dlg = null;
+            }
+            active_tabs.clear();
+        } break;
         }
         return 0;
     }
@@ -254,7 +243,7 @@ namespace imageview::settings_ui
     {
         if(settings_dlg == null) {
             CHK_NULL(settings_dlg = CreateDialogParamW(
-                         app::instance, MAKEINTRESOURCEW(IDD_DIALOG_SETTINGS), null, main_dlgproc, tab_id));
+                         app::instance, MAKEINTRESOURCEW(IDD_DIALOG_SETTINGS), app_hwnd, main_dlgproc, tab_id));
         } else {
             HWND tab_ctrl = GetDlgItem(settings_dlg, IDC_SETTINGS_TAB_CONTROL);
             for(auto t : active_tabs) {
@@ -331,7 +320,9 @@ namespace imageview::settings_ui
         if(settings_dlg != null) {
             settings_t *settings_copy = new settings_t();
             *settings_copy = settings;
-            PostMessage(settings_dlg, app::WM_NEW_SETTINGS, 0, reinterpret_cast<LPARAM>(settings_copy));
+            if(!PostMessage(settings_dlg, app::WM_NEW_SETTINGS, 0, reinterpret_cast<LPARAM>(settings_copy))) {
+                delete settings_copy;
+            }
         }
     }
 

@@ -14,17 +14,31 @@ rem         build\x64-Dist\imageview.exe
 rem ----------------------------------------------------------------------
 setlocal enabledelayedexpansion
 
-set CONFIGS=Debug
+set CONFIGS=
 set CLEAN=
 for %%A in (%*) do (
-    if /i "%%A"=="debug" set CONFIGS=Debug
-    if /i "%%A"=="release" set CONFIGS=Release
-    if /i "%%A"=="dist" set CONFIGS=Dist
-    if /i "%%A"=="all" set CONFIGS=Debug Release Dist
-    if /i "%%A"=="clean" set CLEAN=--clean-first
+    if /i "%%A"=="debug" (
+        set CONFIGS=!CONFIGS! Debug
+    ) else if /i "%%A"=="release" (
+        set CONFIGS=!CONFIGS! Release
+    ) else if /i "%%A"=="dist" (
+        set CONFIGS=!CONFIGS! Dist
+    ) else if /i "%%A"=="all" (
+        set CONFIGS=Debug Release Dist
+    ) else if /i "%%A"=="clean" (
+        set CLEAN=--clean-first
+    ) else (
+        echo Unknown build argument: %%A
+        exit /b 1
+    )
 )
+if not defined CONFIGS set CONFIGS=Debug
 
-if not defined VCINSTALLDIR (
+set NEED_VCVARS=0
+if not defined VCINSTALLDIR set NEED_VCVARS=1
+if /i not "%VSCMD_ARG_TGT_ARCH%"=="x64" set NEED_VCVARS=1
+
+if "!NEED_VCVARS!"=="1" (
     set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
     if not exist "!VSWHERE!" (
         echo vswhere.exe not found - is Visual Studio 2022 installed?

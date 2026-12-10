@@ -18,26 +18,64 @@ namespace
                                  std::wstring const &expected_value,
                                  bool &is_correct)
     {
-        DWORD value_size = 0;    // bytes, including the terminator
-        LSTATUS l = RegGetValueW(key, path.c_str(), name.c_str(), RRF_RT_REG_SZ, null, null, &value_size);
+        for(int attempt = 0; attempt < 3; ++attempt) {
+            DWORD type = 0;
+            DWORD value_size = 0;    // bytes, including the terminator
+            LSTATUS l = RegGetValueW(key,
+                                     path.c_str(),
+                                     name.c_str(),
+                                     RRF_RT_REG_SZ | RRF_RT_REG_NONE,
+                                     &type,
+                                     null,
+                                     &value_size);
 
-        if(l == ERROR_PATH_NOT_FOUND || l == ERROR_FILE_NOT_FOUND) {
+            if(l == ERROR_PATH_NOT_FOUND || l == ERROR_FILE_NOT_FOUND || l == ERROR_UNSUPPORTED_TYPE) {
+                return S_OK;
+            }
+            CHK_LSTATUS(l);
+
+            if(type == REG_NONE) {
+                is_correct |= expected_value.empty();
+                return S_OK;
+            }
+
+            constexpr DWORD max_registry_string_bytes = 64 * 1024;
+            if(value_size > max_registry_string_bytes) {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+
+            std::wstring value;
+            value.resize(value_size / sizeof(wchar) + 1);
+            value_size = static_cast<DWORD>(value.size() * sizeof(wchar));
+            l = RegGetValueW(key,
+                             path.c_str(),
+                             name.c_str(),
+                             RRF_RT_REG_SZ | RRF_RT_REG_NONE,
+                             &type,
+                             value.data(),
+                             &value_size);
+            if(l == ERROR_MORE_DATA) {
+                continue;
+            }
+            if(l == ERROR_PATH_NOT_FOUND || l == ERROR_FILE_NOT_FOUND || l == ERROR_UNSUPPORTED_TYPE) {
+                return S_OK;
+            }
+            CHK_LSTATUS(l);
+
+            if(type == REG_NONE) {
+                is_correct |= expected_value.empty();
+                return S_OK;
+            }
+
+            value.resize(value_size / sizeof(wchar));
+            while(!value.empty() && value.back() == '\0') {
+                value.pop_back();
+            }
+
+            is_correct |= _wcsicmp(value.c_str(), expected_value.c_str()) == 0;
             return S_OK;
         }
-        CHK_LSTATUS(l);
-
-        std::wstring value;
-        value.resize(value_size / sizeof(wchar) + 1);
-        value_size = static_cast<DWORD>(value.size() * sizeof(wchar));
-        CHK_LSTATUS(RegGetValueW(key, path.c_str(), name.c_str(), RRF_RT_REG_SZ, null, value.data(), &value_size));
-
-        while(!value.empty() && value.back() == '\0') {
-            value.pop_back();
-        }
-
-        is_correct |= _wcsicmp(value.c_str(), expected_value.c_str()) == 0;
-
-        return S_OK;
+        return HRESULT_FROM_WIN32(ERROR_MORE_DATA);
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -141,7 +179,10 @@ namespace
         std::wstring app_friendly_name = imageview::localize(IDS_AppName);
 
         std::wstring handler_name = std::format(L"ImageView.file");
-        std::wstring exe_name = std::format(L"ImageView.exe");
+        std::wstring exe_name;
+        if(FAILED(imageview::file::get_filename(app_filename, exe_name)) || exe_name.empty()) {
+            exe_name = L"ImageView.exe";
+        }
 
         std::wstring handler_path = std::format(L"SOFTWARE\\Classes\\{}", handler_name);
         std::wstring handler_command_path = std::format(L"{}\\shell\\open\\command", handler_path);

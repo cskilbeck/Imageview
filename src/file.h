@@ -7,6 +7,7 @@ namespace imageview::file
     HRESULT load(std::wstring const &filename, std::vector<byte> &buffer, HANDLE cancel_event = null);
     HRESULT get_full_path(std::wstring const &filename, std::wstring &fullpath);
     HRESULT get_path(std::wstring const &filename, std::wstring &path);
+    std::wstring join_path(std::wstring const &dir, std::wstring const &name);
     HRESULT get_barename(std::wstring const &filename, std::wstring &name);
     HRESULT get_filename(std::wstring const &filename, std::wstring &name);
     HRESULT get_extension(std::wstring const &filename, std::wstring &extension);

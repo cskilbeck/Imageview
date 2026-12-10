@@ -10,6 +10,8 @@ namespace
 
     HBRUSH on_ctl_color_base(HWND hwnd, HDC hdc, HWND hwndChild, int type)
     {
+        SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+        SetBkColor(hdc, GetSysColor(COLOR_WINDOW));
         return GetSysColorBrush(COLOR_WINDOW);
     }
 }
@@ -19,18 +21,19 @@ namespace imageview::settings_ui
     //////////////////////////////////////////////////////////////////////
     // erk - forward mousewheel messages for sliders to the tab page (parent of parent)
 
-    LRESULT CALLBACK slider_subclass_handler(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR)
+    LRESULT CALLBACK slider_subclass_handler(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR subclass_id, DWORD_PTR)
     {
         switch(msg) {
         case WM_MOUSEWHEEL:
             // ack!
             SendMessage(GetParent(GetParent(hwnd)), msg, wparam, lparam);
-            break;
+            return 0;
 
-        default:
-            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(hwnd, slider_subclass_handler, subclass_id);
+            break;
         }
-        return 0;
+        return DefSubclassProc(hwnd, msg, wparam, lparam);
     }
 
     //////////////////////////////////////////////////////////////////////

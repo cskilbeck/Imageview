@@ -62,26 +62,15 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
-    // wic factory admin
+    // wic factory admin: create a fresh apartment-local factory per call (STA-safe, no leak)
 
-    INIT_ONCE init_wic_once = INIT_ONCE_STATIC_INIT;
-    IWICImagingFactory *wic_factory = null;
-
-    BOOL WINAPI init_wic_factory(PINIT_ONCE, PVOID, PVOID *ifactory) noexcept
+    ComPtr<IWICImagingFactory> get_wic() noexcept
     {
-        return SUCCEEDED(CoCreateInstance(
-            CLSID_WICImagingFactory, null, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), ifactory));
-    }
-
-    //////////////////////////////////////////////////////////////////////
-
-    IWICImagingFactory *get_wic() noexcept
-    {
-        if(!InitOnceExecuteOnce(&init_wic_once, init_wic_factory, null, reinterpret_cast<LPVOID *>(&wic_factory))) {
-
+        ComPtr<IWICImagingFactory> factory;
+        if(FAILED(CoCreateInstance(CLSID_WICImagingFactory, null, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
             return null;
         }
-        return wic_factory;
+        return factory;
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -121,15 +110,21 @@ namespace
         return limit;
     }
 
-    SIZE decoded_dimensions(SIZE const &s)
+    SIZE decoded_dimensions(uint width, uint height)
     {
-        uint64 bytes = bytes_per_row(s.cx) * s.cy;
+        uint64 bytes = bytes_per_row(width) * static_cast<uint64>(height);
         uint64 limit = max_full_res_bytes();
         if(bytes <= limit) {
-            return s;
+            return { static_cast<LONG>(width), static_cast<LONG>(height) };
         }
         double f = sqrt(static_cast<double>(limit) / static_cast<double>(bytes));
-        return { std::max(1L, static_cast<LONG>(s.cx * f)), std::max(1L, static_cast<LONG>(s.cy * f)) };
+        return { std::max(1L, static_cast<LONG>(width * f)), std::max(1L, static_cast<LONG>(height * f)) };
+    }
+
+    SIZE decoded_dimensions(SIZE const &s)
+    {
+        return decoded_dimensions(static_cast<uint>(std::max<LONG>(0, s.cx)),
+                                  static_cast<uint>(std::max<LONG>(0, s.cy)));
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -183,22 +178,54 @@ namespace
         if(icc.size() < 132) {
             return false;
         }
+        // ICC header bytes 16..19: data colour space must be 'RGB ' (rejects Gray, CMYK, Lab, etc.)
+        if(be32(16) != 'RGB ') {
+            return false;
+        }
+
+        bool desc_is_srgb = false;
+        bool rxyz_is_srgb = false;
+        bool rtrc_is_srgb = false;
+
         uint32 const count = be32(128);
         for(uint32 i = 0; i < count && 132 + (i + 1) * 12llu <= icc.size(); ++i) {
             size_t const e = 132 + i * 12llu;
-            if(be32(e) != 'desc') {
-                continue;
-            }
+            uint32 const sig = be32(e);
             size_t const offset = be32(e + 4);
             size_t const size = be32(e + 8);
             if(offset > icc.size() || size > icc.size() - offset) {
                 return false;
             }
-            std::string_view tag(reinterpret_cast<char const *>(icc.data() + offset), size);
-            using namespace std::string_view_literals;
-            return tag.find("sRGB"sv) != std::string_view::npos || tag.find("\0s\0R\0G\0B"sv) != std::string_view::npos;
+            if(sig == 'desc') {
+                std::string_view tag(reinterpret_cast<char const *>(icc.data() + offset), size);
+                using namespace std::string_view_literals;
+                bool has_srgb =
+                    tag.find("sRGB"sv) != std::string_view::npos || tag.find("\0s\0R\0G\0B"sv) != std::string_view::npos;
+                bool has_non_srgb = tag.find("Linear"sv) != std::string_view::npos ||
+                                    tag.find("linear"sv) != std::string_view::npos ||
+                                    tag.find("\0L\0i\0n\0e\0a\0r"sv) != std::string_view::npos ||
+                                    tag.find("scRGB"sv) != std::string_view::npos ||
+                                    tag.find("P3"sv) != std::string_view::npos;
+                desc_is_srgb = has_srgb && !has_non_srgb;
+            } else if(sig == 'rXYZ' && size >= 20 && be32(offset) == 'XYZ ') {
+                // D50-adapted sRGB red primary X is ~0.4361 (0x00006FA2 in s15Fixed16);
+                // Display P3 is ~0.5151, Adobe RGB is ~0.6097, ProPhoto is ~0.7977
+                int32 const rx = static_cast<int32>(be32(offset + 8));
+                rxyz_is_srgb = rx >= 27500 && rx <= 29600;
+            } else if(sig == 'rTRC' && size >= 12) {
+                uint32 const type = be32(offset);
+                if(type == 'curv') {
+                    // count == 0 is linear identity, count == 1 is pure gamma (sRGB is piecewise)
+                    uint32 const entries = be32(offset + 8);
+                    rtrc_is_srgb = entries > 1;
+                } else if(type == 'para' && size >= 16) {
+                    // parametric sRGB curve has gamma >= 2.0 (s15Fixed16)
+                    int32 const g = static_cast<int32>(be32(offset + 12));
+                    rtrc_is_srgb = g >= 0x00020000;
+                }
+            }
         }
-        return false;
+        return desc_is_srgb && rxyz_is_srgb && rtrc_is_srgb;
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -221,31 +248,35 @@ namespace
         }
         CHK_HR(frame->GetColorContexts(count, raw.data(), &count));
 
-        IWICColorContext *source = null;
+        // Prefer an embedded ICC profile over the EXIF ColorSpace tag
+        IWICColorContext *profile_ctx = null;
+        IWICColorContext *exif_ctx = null;
 
-        for(UINT i = 0; i < count && source == null; ++i) {
+        for(UINT i = 0; i < count; ++i) {
             WICColorContextType type;
             if(FAILED(raw[i]->GetType(&type))) {
                 continue;
             }
-            if(type == WICColorContextProfile) {
+            if(type == WICColorContextProfile && profile_ctx == null) {
                 UINT size = 0;
                 CHK_HR(raw[i]->GetProfileBytes(0, null, &size));
-                std::vector<byte> icc(size);
+                std::vector<byte> icc;
+                CHK_HR(imageview::resize_buffer(icc, size));
                 CHK_HR(raw[i]->GetProfileBytes(size, icc.data(), &size));
                 if(is_srgb_profile(icc)) {
                     return S_FALSE;
                 }
-                source = raw[i];
-            } else if(type == WICColorContextExifColorSpace) {
+                profile_ctx = raw[i];
+            } else if(type == WICColorContextExifColorSpace && exif_ctx == null) {
                 UINT colour_space = 0;
                 // 1 = sRGB, 2 = Adobe RGB, 0xffff = uncalibrated
                 if(SUCCEEDED(raw[i]->GetExifColorSpace(&colour_space)) && colour_space == 2) {
-                    source = raw[i];
+                    exif_ctx = raw[i];
                 }
             }
         }
 
+        IWICColorContext *source = profile_ctx != null ? profile_ctx : exif_ctx;
         if(source == null) {
             return S_FALSE;
         }
@@ -280,7 +311,9 @@ namespace
     HRESULT copy_metadata(IWICImagingFactory *wic,
                           std::vector<byte> const &source_file,
                           GUID const &container_format,
-                          IWICBitmapFrameEncode *frame)
+                          IWICBitmapFrameEncode *frame,
+                          uint out_width,
+                          uint out_height)
     {
         if(source_file.size() > UINT32_MAX) {
             return HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
@@ -334,6 +367,9 @@ namespace
         ComPtr<IWICMetadataQueryWriter> app1_writer;
         CHK_HR(component_factory->CreateQueryWriterFromReader(app1_reader.Get(), null, &app1_writer));
 
+        // Strip embedded EXIF thumbnail (IFD1) so cropped/rotated JPEGs don't leak the original image
+        (void)app1_writer->RemoveMetadataByName(L"/thumb");
+
         ComPtr<IWICMetadataQueryWriter> writer;
         CHK_HR(frame->GetMetadataQueryWriter(&writer));
 
@@ -342,12 +378,27 @@ namespace
         value.vt = VT_UNKNOWN;
         value.punkVal = app1_writer.Get();
         CHK_HR(writer->SetMetadataByName(L"/app1", &value));
+        (void)writer->RemoveMetadataByName(L"/app1/thumb");
 
         PROPVARIANT orientation;
         PropVariantInit(&orientation);
         orientation.vt = VT_UI2;
         orientation.uiVal = PHOTO_ORIENTATION_NORMAL;
         (void)writer->SetMetadataByName(L"/app1/ifd/{ushort=274}", &orientation);
+
+        // Update EXIF PixelXDimension / PixelYDimension if an ExifIFD is present
+        PROPVARIANT exif_ifd;
+        PropVariantInit(&exif_ifd);
+        if(SUCCEEDED(app1_reader->GetMetadataByName(L"/ifd/exif", &exif_ifd))) {
+            (void)PropVariantClear(&exif_ifd);
+            PROPVARIANT dim;
+            PropVariantInit(&dim);
+            dim.vt = VT_UI4;
+            dim.ulVal = out_width;
+            (void)writer->SetMetadataByName(L"/app1/ifd/exif/{ushort=40962}", &dim);
+            dim.ulVal = out_height;
+            (void)writer->SetMetadataByName(L"/app1/ifd/exif/{ushort=40963}", &dim);
+        }
 
         return S_OK;
     }
@@ -478,27 +529,37 @@ namespace
         while(enumerator->Next(1, &current, &fetched) == S_OK) {
 
             ComPtr<IWICBitmapCodecInfo> codecinfo;
-            CHK_HR(current.As(&codecinfo));
+            HRESULT codec_hr = current.As(&codecinfo);
             current.Reset();
+            if(FAILED(codec_hr)) {
+                continue;
+            }
 
             // two step dance to get the len and then the text
             auto get_string = [](auto o, auto fn, std::wstring &str) {
                 UINT str_len = 0;
                 CHK_HR(fn(o, 0, null, &str_len));
+                if(str_len == 0) {
+                    str.clear();
+                    return S_OK;
+                }
                 str.resize(str_len);
                 CHK_HR(fn(o, str_len, str.data(), &str_len));
-                str.pop_back();    // remove null terminator
+                if(!str.empty() && str.back() == L'\0') {
+                    str.pop_back();    // remove null terminator
+                }
                 return S_OK;
             };
 
             std::wstring name;
             std::wstring extensions;
-
-            CHK_HR(get_string(codecinfo.Get(), std::mem_fn(&IWICBitmapCodecInfo::GetFriendlyName), name));
-            CHK_HR(get_string(codecinfo.Get(), std::mem_fn(&IWICBitmapCodecInfo::GetFileExtensions), extensions));
-
             GUID container_format;
-            CHK_HR(codecinfo->GetContainerFormat(&container_format));
+
+            if(FAILED(get_string(codecinfo.Get(), std::mem_fn(&IWICBitmapCodecInfo::GetFriendlyName), name)) ||
+               FAILED(get_string(codecinfo.Get(), std::mem_fn(&IWICBitmapCodecInfo::GetFileExtensions), extensions)) ||
+               FAILED(codecinfo->GetContainerFormat(&container_format))) {
+                continue;
+            }
 
             // strip " Encoder" , " Decoder" from friendly name
             // TODO (chs): find a better way!
@@ -712,8 +773,12 @@ namespace imageview::image
         dst_pitch = static_cast<uint>(bytes_per_row(dst_w));
         CHK_HR(resize_buffer(dst, static_cast<uint64>(dst_pitch) * dst_h));
 
-        std::vector<float> acc;
-        acc.resize(src.width * 4llu);
+        size_t const acc_len = static_cast<size_t>(src.width) * 4llu;
+        CHK_HR(check_can_allocate(acc_len * sizeof(float)));
+        std::unique_ptr<float[]> acc(new(std::nothrow) float[acc_len]);
+        if(!acc) {
+            return E_OUTOFMEMORY;
+        }
 
         double const sx = static_cast<double>(src.width) / dst_w;
         double const sy = static_cast<double>(src.height) / dst_h;
@@ -723,7 +788,7 @@ namespace imageview::image
             double const y0 = dy * sy;
             double const y1 = std::min<double>(src.height, (dy + 1) * sy);
 
-            std::fill(acc.begin(), acc.end(), 0.0f);
+            std::fill_n(acc.get(), acc_len, 0.0f);
             float total_y = 0;
 
             for(uint y = static_cast<uint>(y0); y < y1; ++y) {
@@ -732,7 +797,7 @@ namespace imageview::image
                     continue;
                 }
                 byte const *row = src.pixels + static_cast<size_t>(src.row_pitch) * y;
-                float *a = acc.data();
+                float *a = acc.get();
                 if(!src.has_alpha) {
                     size_t const n = src.width * 4llu;
                     for(size_t i = 0; i < n; ++i) {
@@ -768,7 +833,7 @@ namespace imageview::image
                     if(wx <= 0) {
                         continue;
                     }
-                    float const *a = acc.data() + x * 4llu;
+                    float const *a = acc.get() + x * 4llu;
                     for(int c = 0; c < 4; ++c) {
                         sum[c] += wx * a[c];
                     }
@@ -844,12 +909,24 @@ namespace imageview::image
             return E_NOINTERFACE;
         }
 
-        // it does have to open the file which might be very slow under certain
-        // conditions but that's ok, this is all happening in a thread
+        // open the handle ourselves so we can suppress LastAccessTime updates during prefetch probes
+        DWORD const share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        HANDLE file_handle = CreateFileW(
+            filename.c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES, share_mode, null, OPEN_EXISTING, 0, null);
+        if(file_handle == INVALID_HANDLE_VALUE) {
+            file_handle = CreateFileW(filename.c_str(), GENERIC_READ, share_mode, null, OPEN_EXISTING, 0, null);
+        }
+        if(file_handle == INVALID_HANDLE_VALUE) {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
+        DEFER(CloseHandle(file_handle));
+
+        FILETIME no_access_update{ 0xffffffffu, 0xffffffffu };
+        (void)SetFileTime(file_handle, null, &no_access_update, null);
 
         ComPtr<IWICBitmapDecoder> decoder;
-        CHK_HR(wic->CreateDecoderFromFilename(
-            filename.c_str(), null, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder));
+        CHK_HR(wic->CreateDecoderFromFileHandle(
+            reinterpret_cast<ULONG_PTR>(file_handle), null, WICDecodeMetadataCacheOnDemand, &decoder));
 
         // assumption here is that GetFrame() does _NOT_ actually decode the pixels...
         // that's what the docs seem to say, but... well, here's hoping
@@ -861,12 +938,12 @@ namespace imageview::image
 
         CHK_HR(frame->GetSize(&w, &h));
 
-        SIZE s = decoded_dimensions(SIZE{ static_cast<LONG>(w), static_cast<LONG>(h) });
+        SIZE s = decoded_dimensions(w, h);
 
-        width = s.cx;
-        height = s.cy;
+        width = static_cast<uint32>(s.cx);
+        height = static_cast<uint32>(s.cy);
 
-        total_size = bytes_per_row(s.cx) * s.cy + overview_bytes(s);
+        total_size = bytes_per_row(width) * static_cast<uint64>(height) + overview_bytes(s);
 
         return S_OK;
     }
@@ -1026,12 +1103,17 @@ namespace imageview::image
             ComPtr<IWICMetadataQueryReader> mqr;
             if(SUCCEEDED(frame->GetMetadataQueryReader(&mqr))) {
 
-                wchar const *orientation_flag = L"/app1/ifd/{ushort=274}";
-
+                // System.Photo.Orientation works across JPEG, TIFF, HEIF, WebP, JXR, PNG eXIf, RAW;
+                // fall back to JPEG APP1 IFD tag 274 if needed
                 PROPVARIANT var;
                 PropVariantInit(&var);
 
-                if(SUCCEEDED(mqr->GetMetadataByName(orientation_flag, &var))) {
+                HRESULT orient_hr = mqr->GetMetadataByName(L"System.Photo.Orientation", &var);
+                if(FAILED(orient_hr)) {
+                    orient_hr = mqr->GetMetadataByName(L"/app1/ifd/{ushort=274}", &var);
+                }
+
+                if(SUCCEEDED(orient_hr)) {
                     if(var.vt == VT_UI2) {
                         file->exif_orientation = var.uiVal;
                         LOG_DEBUG(L"EXIF orientation for {} is {} (WIC transform {}, setting={})",
@@ -1108,7 +1190,7 @@ namespace imageview::image
         // 2. colour management: embedded profile to sRGB (best effort, else as-is)
 
         {
-            HRESULT hr = convert_to_srgb(wic, frame.Get(), bmp_src);
+            HRESULT hr = convert_to_srgb(wic.Get(), frame.Get(), bmp_src);
             if(FAILED(hr)) {
                 LOG_WARN(L"Colour profile of {} not applied: {}", file->filename, windows_error_message(hr));
             } else if(hr == S_OK) {
@@ -1199,6 +1281,9 @@ namespace imageview::image
             pixel_mapping m = pixel_mapping::from_exif(w, h, file->exif_orientation);
 
             uint64 out_pitch = bytes_per_row(m.width);
+            if(out_pitch > UINT32_MAX) {
+                return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
+            }
             std::vector<byte> oriented;
             CHK_HR(resize_buffer(oriented, out_pitch * m.height));
 
@@ -1211,7 +1296,7 @@ namespace imageview::image
             file->img.pixels = file->pixels.data();
 
             // source dimensions as displayed (rotated by 90/270?)
-            if(m.width != w) {
+            if(m.xx == 0) {
                 std::swap(file->source_width, file->source_height);
             }
         }
@@ -1245,13 +1330,16 @@ namespace imageview::image
         pixel_mapping m = pixel_mapping::from_exif(img.width, img.height, file->exif_orientation);
 
         uint64 row_pitch = bytes_per_row(m.width);
+        if(row_pitch > UINT32_MAX) {
+            return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
+        }
 
         std::vector<byte> pixels;
         CHK_HR(resize_buffer(pixels, row_pitch * m.height));
 
         copy_mapped(img, m, 0, 0, m.width, m.height, pixels.data(), row_pitch);
 
-        if(m.width != img.width) {
+        if(m.xx == 0) {
             std::swap(file->source_width, file->source_height);
         }
 
@@ -1305,7 +1393,7 @@ namespace imageview::image
 
         // best effort: copy resolution and (JPEG to JPEG) EXIF from the original file
         if(source_file != null && !source_file->empty()) {
-            HRESULT hr = copy_metadata(wic, *source_file, container_format, frame.Get());
+            HRESULT hr = copy_metadata(wic.Get(), *source_file, container_format, frame.Get(), m.width, m.height);
             if(FAILED(hr)) {
                 LOG_INFO(L"Metadata not copied to {}: {}", filename, windows_error_message(hr));
             }
@@ -1318,15 +1406,48 @@ namespace imageview::image
         if(pixel_format != GUID_WICPixelFormat32bppBGRA) {
 
             ComPtr<IWICFormatConverter> format_converter;
-
             CHK_HR(wic->CreateFormatConverter(&format_converter));
 
-            CHK_HR(format_converter->Initialize(bmp_src.Get(),
-                                                pixel_format,
-                                                WICBitmapDitherTypeErrorDiffusion,
-                                                null,
-                                                0.0f,
-                                                WICBitmapPaletteTypeMedianCut));
+            ComPtr<IWICPalette> palette;
+            WICBitmapPaletteType palette_type = WICBitmapPaletteTypeCustom;
+            WICBitmapDitherType dither_type = WICBitmapDitherTypeNone;
+            double alpha_threshold = 0.0;
+
+            bool is_indexed = false;
+            ComPtr<IWICComponentInfo> comp_info;
+            if(SUCCEEDED(wic->CreateComponentInfo(pixel_format, &comp_info))) {
+                ComPtr<IWICPixelFormatInfo2> fmt_info2;
+                WICPixelFormatNumericRepresentation rep = WICPixelFormatNumericRepresentationUnspecified;
+                if(SUCCEEDED(comp_info.As(&fmt_info2)) && SUCCEEDED(fmt_info2->GetNumericRepresentation(&rep))) {
+                    is_indexed = (rep == WICPixelFormatNumericRepresentationIndexed);
+                }
+            }
+            if(!is_indexed) {
+                is_indexed = (pixel_format == GUID_WICPixelFormat8bppIndexed ||
+                              pixel_format == GUID_WICPixelFormat4bppIndexed ||
+                              pixel_format == GUID_WICPixelFormat2bppIndexed ||
+                              pixel_format == GUID_WICPixelFormat1bppIndexed);
+            }
+
+            if(is_indexed) {
+                uint max_colors = 256;
+                if(pixel_format == GUID_WICPixelFormat4bppIndexed) {
+                    max_colors = 16;
+                } else if(pixel_format == GUID_WICPixelFormat2bppIndexed) {
+                    max_colors = 4;
+                } else if(pixel_format == GUID_WICPixelFormat1bppIndexed) {
+                    max_colors = 2;
+                }
+                BOOL add_transparent = src.has_alpha ? TRUE : FALSE;
+                CHK_HR(wic->CreatePalette(&palette));
+                CHK_HR(palette->InitializeFromBitmap(bmp_src.Get(), max_colors, add_transparent));
+                CHK_HR(frame->SetPalette(palette.Get()));
+                dither_type = WICBitmapDitherTypeErrorDiffusion;
+                alpha_threshold = add_transparent ? 50.0 : 0.0;
+            }
+
+            CHK_HR(format_converter->Initialize(
+                bmp_src.Get(), pixel_format, dither_type, palette.Get(), alpha_threshold, palette_type));
 
             bmp_src.Attach(format_converter.Detach());
         }
@@ -1369,23 +1490,48 @@ namespace imageview::image
             return WEB_E_UNSUPPORTED_FORMAT;    // unknown format
         }
 
-        std::wstring temp_name = std::format(L"{}.{:x}.imageview-tmp", filename, GetTickCount64());
+        static std::atomic<uint64> save_seq{ 0 };
+        uint64 seq = ++save_seq;
+        DWORD pid = GetCurrentProcessId();
+
+        std::wstring target_name;
+        if(FAILED(file::get_full_path(filename, target_name))) {
+            target_name = filename;
+        }
+
+        std::wstring temp_name = std::format(L"{}.{}.{}.ivtmp", target_name, pid, seq);
+        if(temp_name.size() >= MAX_PATH - 4 && !target_name.starts_with(L"\\\\?\\")) {
+            if(target_name.starts_with(L"\\\\")) {
+                target_name = L"\\\\?\\UNC\\" + target_name.substr(2);
+            } else {
+                target_name = L"\\\\?\\" + target_name;
+            }
+            temp_name = std::format(L"{}.{}.{}.ivtmp", target_name, pid, seq);
+        }
 
         HRESULT hr = encode_file(temp_name, f->second, src, m, source_file);
 
         if(SUCCEEDED(hr)) {
-            if(GetFileAttributesW(filename.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                // keeps the original's attributes, ACL, creation time etc
-                if(!ReplaceFileW(filename.c_str(),
+            if(GetFileAttributesW(target_name.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                // keeps the original's attributes, ACL, creation time etc; fall back to MoveFileExW
+                // on filesystems (e.g. FAT/SMB) where ReplaceFileW isn't supported
+                if(!ReplaceFileW(target_name.c_str(),
                                  temp_name.c_str(),
                                  null,
                                  REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS,
                                  null,
                                  null)) {
-                    hr = HRESULT_FROM_WIN32(GetLastError());
-                    LOG_ERROR(L"ReplaceFile {} failed: {}", filename, windows_error_message(hr));
+                    DWORD rep_err = GetLastError();
+                    if(!MoveFileExW(
+                           temp_name.c_str(), target_name.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                        hr = HRESULT_FROM_WIN32(GetLastError());
+                        LOG_ERROR(L"ReplaceFile ({}) and MoveFileEx {} failed: {}",
+                                  rep_err,
+                                  filename,
+                                  windows_error_message(hr));
+                    }
                 }
-            } else if(!MoveFileExW(temp_name.c_str(), filename.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            } else if(!MoveFileExW(temp_name.c_str(), target_name.c_str(), MOVEFILE_WRITE_THROUGH)) {
                 hr = HRESULT_FROM_WIN32(GetLastError());
             }
         }
@@ -1451,6 +1597,7 @@ namespace imageview::image
 
                 scaled.width = s.cx;
                 scaled.height = s.cy;
+                scaled.has_alpha = image.has_alpha;
                 CHK_HR(downscale_pixels(image, scaled.width, scaled.height, scaled_pixels, scaled.row_pitch));
                 scaled.pixels = scaled_pixels.data();
                 src = &scaled;

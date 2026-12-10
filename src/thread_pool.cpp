@@ -9,28 +9,25 @@ namespace imageview
 
     void thread_pool_t::increment_thread_count()
     {
-        InterlockedIncrement(&thread_count);
+        std::lock_guard lock(thread_mutex);
+        thread_count += 1;
     }
 
     //////////////////////////////////////////////////////////////////////
 
-    HRESULT thread_pool_t::decrement_thread_count()
+    void thread_pool_t::decrement_thread_count()
     {
-        // The _ONLY_ thing you can do after decrementing thread_count is set thread_exit_event
-        InterlockedDecrement(&thread_count);
-
-        // also can't really check if this fails because that would involve other things
-        // happening in case of failure. Also, it won't fail. FLW.
-        SetEvent(thread_exit_event);
-        return S_OK;
+        std::lock_guard lock(thread_mutex);
+        thread_count -= 1;
+        if(thread_count == 0) {
+            thread_cv.notify_all();
+        }
     }
 
     //////////////////////////////////////////////////////////////////////
 
     HRESULT thread_pool_t::init()
     {
-        CHK_NULL(thread_exit_event = CreateEventW(null, false, false, null));
-
         // leave cores for the UI thread and the requested load
         max_workers = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 2, 4);
 
@@ -113,11 +110,7 @@ namespace imageview
             work_queue.clear();
         }
 
-        while(InterlockedCompareExchange(&thread_count, 0, 0) != 0) {
-
-            WaitForSingleObject(thread_exit_event, INFINITE);
-        }
-
-        CloseHandle(thread_exit_event);
+        std::unique_lock lock(thread_mutex);
+        thread_cv.wait(lock, [this]() { return thread_count == 0; });
     }
 }

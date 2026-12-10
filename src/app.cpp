@@ -170,14 +170,29 @@ namespace
     int current_file_cursor{ -1 };
 
     //////////////////////////////////////////////////////////////////////
+    // case-insensitive path comparator matching Windows ordinal filename semantics
+
+    struct path_less
+    {
+        bool operator()(std::wstring const &a, std::wstring const &b) const noexcept
+        {
+            return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE) ==
+                   CSTR_LESS_THAN;
+        }
+    };
+
+    //////////////////////////////////////////////////////////////////////
     // files which have been loaded
 
-    std::unordered_map<std::wstring, image::image_file *> loaded_files;
+    std::map<std::wstring, image::image_file *, path_less> loaded_files;
 
     //////////////////////////////////////////////////////////////////////
     // files which have been requested to load
 
-    std::unordered_map<std::wstring, image::image_file *> loading_files;
+    std::map<std::wstring, image::image_file *, path_less> loading_files;
+
+    // incremented when EXIF rotation setting changes so stale in-flight decodes are discarded
+    uint64 load_generation{ 0 };
 
     //////////////////////////////////////////////////////////////////////
 
@@ -209,12 +224,16 @@ namespace
     // which image currently being displayed (which might be that dodgy clipboard one)
     image::image_file *current_file{ null };
 
+    // file pinned while a modal Save dialog is open (prevents eviction/swap mid-save)
+    image::image_file *pinned_save_file{ null };
+    bool pinned_save_file_orphaned{ false };
+
     // wait on this before sending a message to the window which must arrive safely
     HANDLE window_created_event{ null };
 
     // admin for showing a message
     std::wstring current_message;
-    double message_timestamp{ 0 };
+    uint64 message_timestamp_ms{ 0 };
     int message_fade_time{ 0 };
 
     vec2 small_label_size{ 0, 0 };
@@ -230,7 +249,7 @@ namespace
     uint64 cache_reserved{ 0 };
 
     // prefetch size probe results for the current folder (0 = can't be loaded, don't retry)
-    std::unordered_map<std::wstring, uint64> prefetch_sizes;
+    std::map<std::wstring, uint64, path_less> prefetch_sizes;
 
     // how many times WM_SHOWWINDOW (because startup hassle)
     int window_show_count{ 0 };
@@ -289,8 +308,6 @@ namespace
     ComPtr<IDCompositionVisual> directcomposition_visual;
 #endif
 
-    ComPtr<ID3D11PixelShader> main_shader;
-
     ComPtr<ID3D11PixelShader> texture_shader;
     ComPtr<ID3D11PixelShader> solid_shader;
     ComPtr<ID3D11PixelShader> stripe_shader;
@@ -307,7 +324,7 @@ namespace
 
     ComPtr<ID3D11BlendState> blend_state;
 
-    ComPtr<IDWriteFactory1> dwrite_factory;
+    ComPtr<IDWriteFactory5> dwrite_factory;
     ComPtr<ID2D1Factory> d2d_factory;
     ComPtr<ID2D1RenderTarget> d2d_render_target;
 
@@ -347,7 +364,8 @@ namespace
     bool grabbing_selection{ false };
 
     bool select_active{ false };          // a defined selection rectangle exists
-    selection_hover_t selection_hover;    // where on the selection rectangle being hovered
+    selection_hover_t selection_hover{ sel_hover_outside };    // where on the selection rectangle being hovered
+    bool app_active{ true };
     vec2 drag_select_pos{ 0, 0 };         // where they originally grabbed the selection rectangle in texels
     vec2 selection_size{ 0, 0 };          // size of selection rectangle in texels
 
@@ -420,6 +438,7 @@ namespace
 
     // the graphics device was lost and couldn't be recreated yet, keep trying
     bool device_retry_pending{ false };
+    uint64 device_retry_after_ms{ 0 };
 
     // full path of a file the user explicitly opened, added to Recent when it's shown (see load_image)
     std::wstring recent_pending;
@@ -427,6 +446,9 @@ namespace
 #if IMAGEVIEW_AUTOMATION
     // automation: make the next Present() report DXGI_ERROR_DEVICE_REMOVED
     bool simulate_device_lost{ false };
+
+    // automation: fail this many subsequent create_device() calls (exercises retry loop)
+    int simulate_device_fail_count{ 0 };
 
     // automation: make the next show_image fail as if create_texture had
     bool fail_next_texture{ false };
@@ -492,20 +514,26 @@ namespace
 
     HRESULT show_image(image::image_file *f);
     HRESULT open_clipboard(HWND owner);
+    void clear_selection();
     void on_exif_prompt();
     void on_prefetch_size(image::image_file *f);
     std::wstring load_error_message(std::wstring const &filename, HRESULT hr);
-    HRESULT update_file_index(image::image_file *f);
     HRESULT update_file_index(image::image_file *f);
 
     //////////////////////////////////////////////////////////////////////
     // set the banner message and how long before it fades out
 
+    double message_elapsed_seconds()
+    {
+        return static_cast<double>(GetTickCount64() - message_timestamp_ms) / 1000.0;
+    }
+
     void set_message(std::wstring const &message, int fade_time)
     {
         current_message = message;
-        message_timestamp = app_timer.wall_time();
+        message_timestamp_ms = GetTickCount64();
         message_fade_time = fade_time;
+        redraw_requested = true;
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -570,6 +598,15 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
+    // wait until the main window exists (returns false if quitting first)
+
+    bool wait_window_or_quit()
+    {
+        HANDLE handles[2] = { window_created_event, quit_event };
+        return WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0;
+    }
+
+    //////////////////////////////////////////////////////////////////////
     // kick off a file loader thread
 
     // requested loads get their own thread right away, prefetches (background) are queued so
@@ -597,9 +634,10 @@ namespace
             }
 
             // let the window know, either way, that the file load attempt is complete, failed or
-            // otherwise
-            WaitForSingleObject(window_created_event, INFINITE);
-            PostMessageW(window, app::WM_FILE_LOAD_COMPLETE, 0, reinterpret_cast<LPARAM>(fl));
+            // otherwise (unless the app is already exiting)
+            if(wait_window_or_quit()) {
+                PostMessageW(window, app::WM_FILE_LOAD_COMPLETE, 0, reinterpret_cast<LPARAM>(fl));
+            }
         };
 
         if(background) {
@@ -621,13 +659,13 @@ namespace
             image::image_file *loser = null;
             uint loser_diff = 0;
             for(auto const &fl : loaded_files) {
-                if(fl.second == current_file) {
+                if(fl.second == current_file || fl.second == pinned_save_file) {
                     continue;
                 }
                 uint diff = (fl.second->index == -1)
                                 ? UINT_MAX
                                 : static_cast<uint>(std::abs(fl.second->index - current_file_cursor));
-                if(diff > loser_diff) {
+                if(loser == null || diff > loser_diff) {
                     loser_diff = diff;
                     loser = fl.second;
                 }
@@ -635,12 +673,12 @@ namespace
 
             if(loser != null) {
 
+                cache_in_use -= loser->total_size();
                 LOG_DEBUG(L"Removing {} ({}) from cache (now {} MB in use)",
                           loser->filename,
                           loser->index,
                           cache_in_use / 1048576);
 
-                cache_in_use -= loser->total_size();
                 loaded_files.erase(loser->filename);
                 delete loser;
             } else {
@@ -683,8 +721,9 @@ namespace
                 CoUninitialize();
             }
 
-            WaitForSingleObject(window_created_event, INFINITE);
-            PostMessageW(window, app::WM_PREFETCH_SIZE, 0, reinterpret_cast<LPARAM>(fl));
+            if(wait_window_or_quit()) {
+                PostMessageW(window, app::WM_PREFETCH_SIZE, 0, reinterpret_cast<LPARAM>(fl));
+            }
         });
     }
 
@@ -694,6 +733,18 @@ namespace
 
     void on_prefetch_size(image::image_file *f)
     {
+        if(f->load_generation != load_generation) {
+            auto it = loading_files.find(f->filename);
+            if(it != loading_files.end() && it->second == f) {
+                loading_files.erase(it);
+            }
+            if(requested_file == f) {
+                requested_file = null;
+            }
+            delete f;
+            return;
+        }
+
         prefetch_sizes[f->filename] = f->estimated_size;
 
         bool const wanted = f == requested_file;
@@ -742,7 +793,7 @@ namespace
                     continue;
                 }
 
-                std::wstring this_file = current_folder_scan->path + L"\\" + info.name;
+                std::wstring this_file = file::join_path(current_folder_scan->path, info.name);
 
                 if(loading_files.contains(this_file) || loaded_files.contains(this_file)) {
                     continue;
@@ -758,6 +809,7 @@ namespace
                 cache_file->filename = this_file;
                 cache_file->is_cache_load = true;
                 cache_file->rotation_option = settings.image_rotation_option;
+                cache_file->load_generation = load_generation;
                 loading_files[this_file] = cache_file;
 
                 if(known != prefetch_sizes.end()) {
@@ -800,12 +852,6 @@ namespace
         // the most recent request wins: arrowing away before it shows means it isn't wanted
         recent_pending = explicit_open ? fullpath : std::wstring{};
 
-        if(folder.empty()) {
-            folder = L".";
-        } else if(folder.back() == '\\') {
-            folder.pop_back();
-        }
-
         // if it's coming from a new folder, kick off a folder scan first
 
         bool is_new_folder;
@@ -833,14 +879,15 @@ namespace
             wchar *fullpath_buffer = new wchar[fullpath.size() + 1];
             memcpy(fullpath_buffer, fullpath.c_str(), (fullpath.size() + 1) * sizeof(wchar));
 
-            PostThreadMessageW(scanner_thread_id, WM_SCAN_FOLDER, 0, reinterpret_cast<LPARAM>(fullpath_buffer));
+            if(!PostThreadMessageW(scanner_thread_id, WM_SCAN_FOLDER, 0, reinterpret_cast<LPARAM>(fullpath_buffer))) {
+                delete[] fullpath_buffer;
+            }
         }
 
-        // if it's in the cache already, just show it
-        // TODO (chs): make this file path compare canonical
+        // if it's in the cache already (and not stale from being overwritten), just show it
 
         auto found = loaded_files.find(fullpath);
-        if(found != loaded_files.end()) {
+        if(found != loaded_files.end() && !found->second->stale) {
             LOG_DEBUG(L"Already got {}", name);
             requested_file = null;
             update_file_index(found->second);
@@ -855,10 +902,10 @@ namespace
             set_message(std::format(L"{}{}", fullpath, localize(IDS_IS_LOADING)), 5);
         }
 
-        // if it's currently being loaded, mark it for viewing when it arrives
+        // if it's currently being loaded with the current generation, mark it for viewing when it arrives
 
         found = loading_files.find(fullpath);
-        if(found != loading_files.end()) {
+        if(found != loading_files.end() && found->second->load_generation == load_generation) {
             LOG_DEBUG(L"In progress {}", name);
             requested_file = found->second;
             // if it's a prefetch (size probe or load) still waiting in the queue, take it out
@@ -880,6 +927,7 @@ namespace
         image::image_file *fl = new image::image_file();
         fl->filename = fullpath;
         fl->rotation_option = settings.image_rotation_option;
+        fl->load_generation = load_generation;
         loading_files[fullpath] = fl;
 
         // when this file arrives, please display it
@@ -1121,15 +1169,27 @@ namespace
         }
 
         if(settings.image_rotation_option != old_settings.image_rotation_option) {
+            load_generation += 1;
             std::wstring reload_filename;
             if(current_file != null && !current_file->is_clipboard) {
                 reload_filename = current_file->filename;
                 current_file = null;
+                image_texture.Reset();
+                image_texture_view.Reset();
+                image_width = image_height = 0;
+                texture_width = texture_height = 0;
+                actual_texture_width = actual_texture_height = 0;
+                clear_selection();
             }
             big_tiles.clear();
+            requested_file = null;
             {
                 for(auto &fl : loaded_files) {
-                    delete fl.second;
+                    if(fl.second == pinned_save_file) {
+                        pinned_save_file_orphaned = true;
+                    } else {
+                        delete fl.second;
+                    }
                 }
                 loaded_files.clear();
                 cache_in_use = 0;
@@ -1162,24 +1222,29 @@ namespace
 
     HRESULT append_clipboard_to_buffer(std::vector<byte> &buffer, UINT format)
     {
+        auto last_error_hr = []() -> HRESULT {
+            DWORD err = GetLastError();
+            return err != 0 ? HRESULT_FROM_WIN32(err) : E_FAIL;
+        };
+
         CHK_HR(open_clipboard(window));
 
         DEFER(CloseClipboard());
 
         HANDLE c = GetClipboardData(format);
         if(c == null) {
-            return HRESULT_FROM_WIN32(GetLastError());
+            return last_error_hr();
         }
 
         void *data = GlobalLock(c);
         if(data == null) {
-            return HRESULT_FROM_WIN32(GetLastError());
+            return last_error_hr();
         }
         DEFER(GlobalUnlock(c));
 
         size_t size = GlobalSize(c);
         if(size == 0) {
-            return HRESULT_FROM_WIN32(GetLastError());
+            return last_error_hr();
         }
 
         size_t existing = buffer.size();
@@ -1404,6 +1469,7 @@ namespace
         // so it's only delivered while this thread is in a message function - let sent
         // messages through
         ULONGLONG const deadline = GetTickCount64() + 5000;
+        DWORD err = 0;
         for(int retry = 0; GetTickCount64() < deadline; ++retry) {
             if(OpenClipboard(owner)) {
                 if(retry != 0) {
@@ -1411,11 +1477,11 @@ namespace
                 }
                 return S_OK;
             }
+            err = GetLastError();
             MsgWaitForMultipleObjects(0, null, FALSE, retry < 10 ? 5 : 20, QS_SENDMESSAGE);
             MSG msg;
             PeekMessageW(&msg, null, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
         }
-        DWORD err = GetLastError();
 
         // who's hogging it?
         HWND holder = GetOpenClipboardWindow();
@@ -1459,6 +1525,9 @@ namespace
         }
         if(SetClipboardData(png_clipboard_format(), job->data) != null) {
             job->data = null;    // the clipboard owns it now
+            if(clipboard_png == job) {
+                clipboard_png.reset();
+            }
         } else {
             LOG_ERROR(L"SetClipboardData(PNG) failed: {}", windows_error_message(GetLastError()));
         }
@@ -1471,7 +1540,7 @@ namespace
     {
         HGLOBAL h{ null };
 
-        explicit hglobal_t(SIZE_T size) : h(GlobalAlloc(GMEM_MOVEABLE, size))
+        explicit hglobal_t(SIZE_T size, UINT flags = GMEM_MOVEABLE) : h(GlobalAlloc(flags, size))
         {
         }
 
@@ -1500,17 +1569,23 @@ namespace
         image::pixel_mapping m;
         CHK_HR(selection_mapping(m));
 
+        if(m.width == 0 || m.height == 0 || m.width > static_cast<uint>(INT_MAX / 4) ||
+           m.height > static_cast<uint>(INT_MAX)) {
+            set_message(std::format(L"{}x{} is too big to copy to the clipboard", m.width, m.height), 3);
+            return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
+        }
+
         int w = static_cast<int>(m.width);
         int h = static_cast<int>(m.height);
 
         size_t pixel_size = 4llu;
-        size_t pixel_buffer_size = pixel_size * m.width * m.height;
+        uint64 pixel_buffer_size = static_cast<uint64>(pixel_size) * m.width * m.height;
 
-        int stride = (((w * 3) + 3) & -4);
-        uint64 dib_img_size64 = static_cast<uint64>(stride) * h;
+        uint64 stride = ((static_cast<uint64>(m.width) * 3) + 3) & ~3llu;
+        uint64 dib_img_size64 = stride * m.height;
 
         // DIB sizes are 32 bit
-        if(m.width > INT_MAX / 4 || pixel_buffer_size + sizeof(BITMAPV5HEADER) > UINT32_MAX ||
+        if(pixel_buffer_size + sizeof(BITMAPV5HEADER) > UINT32_MAX ||
            dib_img_size64 + sizeof(BITMAPINFOHEADER) > UINT32_MAX) {
             // TODO (chs): localize
             set_message(std::format(L"{}x{} is too big to copy to the clipboard", w, h), 3);
@@ -1553,14 +1628,18 @@ namespace
         // the image pixels are BGRA, same as the DIBV5, so straight in (flipped/rotated as displayed)
         image::copy_mapped(current_file->img, m, 0, 0, m.width, m.height, pixels, m.width * pixel_size);
 
-        // the PNG encoder gets its own copy of the pixels
-        auto pixels_copy = std::make_shared<byte[]>(pixel_buffer_size);
+        // the PNG encoder gets its own copy of the pixels (nothrow under /EHs-c-)
+        std::shared_ptr<byte[]> pixels_copy(new(std::nothrow) byte[pixel_buffer_size]);
+        if(!pixels_copy) {
+            GlobalUnlock(dibv5_data.h);
+            return E_OUTOFMEMORY;
+        }
         memcpy(pixels_copy.get(), pixels, pixel_buffer_size);
 
-        // create CF_DIB clipformat (24 bit BGR)
+        // create CF_DIB clipformat (24 bit BGR, zero-initialized so row padding bytes never leak heap memory)
 
         size_t dib_buffer_size = sizeof(BITMAPINFOHEADER) + dib_img_size64;
-        hglobal_t dib_data(dib_buffer_size);
+        hglobal_t dib_data(dib_buffer_size, GHND);
         if(dib_data.h == null) {
             GlobalUnlock(dibv5_data.h);
             return E_OUTOFMEMORY;
@@ -1687,7 +1766,7 @@ namespace
 
         wchar const *filepath{ null };
 
-        if(argc > 1 && argv[1] != null) {
+        if(argc > 1 && argv[1] != null && argv[1][0] != L'\0') {
             filepath = argv[1];
         }
 
@@ -1827,9 +1906,11 @@ namespace
 
     void clear_selection()
     {
+        selecting = false;
         drag_selection = false;
         grabbing_selection = false;
         select_active = false;
+        selection_hover = sel_hover_outside;
         set_mouse_cursor(null);
         SetCursor(current_mouse_cursor);    // update cursor now, don't wait for a mouse move
     }
@@ -1848,6 +1929,7 @@ namespace
             selecting = false;
             drag_selection = false;
             grabbing_selection = false;
+            selection_hover = sel_hover_outside;
         }
     }
 
@@ -1865,7 +1947,7 @@ namespace
         clear_selection();
         setup_window_text();
         if(current_file != null && !current_message.empty() && current_message.starts_with(current_file->filename)) {
-            current_message = std::format(L"{} {}x{}", current_file->filename, texture_width, texture_height);
+            current_message = std::format(L"{} {}", current_file->filename, dims_text());
         }
     }
 
@@ -1962,7 +2044,7 @@ namespace
 
         setup_window_text();
         if(current_file != null && !current_message.empty() && current_message.starts_with(current_file->filename)) {
-            current_message = std::format(L"{} {}x{}", current_file->filename, texture_width, texture_height);
+            current_message = std::format(L"{} {}", current_file->filename, dims_text());
         }
     }
 
@@ -1976,8 +2058,8 @@ namespace
         CHK_HR(dwrite_factory->CreateTextLayout(text.c_str(),
                                                 static_cast<UINT32>(text.size()),
                                                 format,
-                                                static_cast<float>(window_width * 2),
-                                                static_cast<float>(window_height * 2),
+                                                std::max(1.0f, dpi_unscale(static_cast<float>(window_width * 2))),
+                                                std::max(1.0f, dpi_unscale(static_cast<float>(window_height * 2))),
                                                 &text_layout));
 
         DWRITE_TEXT_METRICS m;
@@ -1994,8 +2076,9 @@ namespace
 
     HRESULT create_text_formats()
     {
-        float banner_font_size = dpi_scale(16.0f);
-        float label_font_size = dpi_scale(12.0f);
+        // d2d_render_target has dpiX/dpiY set to window DPI, so DirectWrite sizes are in DIPs
+        float banner_font_size = 16.0f;
+        float label_font_size = 12.0f;
 
         auto weight = DWRITE_FONT_WEIGHT_REGULAR;
         auto style = DWRITE_FONT_STYLE_NORMAL;
@@ -2061,6 +2144,12 @@ namespace
         text_outline_brush.Reset();
         text_bg_brush.Reset();
         d2d_render_target.Reset();
+        banner_format.Reset();
+        label_format.Reset();
+        font_collection.Reset();
+        font_context.Reset();
+        dwrite_factory.Reset();
+        d2d_factory.Reset();
 
         rendertarget_view.Reset();
         blend_state.Reset();
@@ -2072,7 +2161,6 @@ namespace
 #endif
         swap_chain.Reset();
 
-        main_shader.Reset();
         texture_shader.Reset();
         solid_shader.Reset();
         stripe_shader.Reset();
@@ -2136,6 +2224,7 @@ namespace
             }
             release_device_resources();
             device_retry_pending = true;
+            device_retry_after_ms = GetTickCount64() + 250;
             return S_OK;
         }
 
@@ -2143,6 +2232,7 @@ namespace
             LOG_INFO(L"Graphics device recreated");
         }
         device_retry_pending = false;
+        device_retry_after_ms = 0;
         LOG_INFO(L"Recovered from device lost");
         return S_OK;
     }
@@ -2153,6 +2243,13 @@ namespace
     {
         LOG_DEBUG(L"CREATE DEVICE: {}x{}", window_width, window_height);
 
+#if IMAGEVIEW_AUTOMATION
+        if(simulate_device_fail_count > 0) {
+            simulate_device_fail_count -= 1;
+            return DXGI_ERROR_DEVICE_REMOVED;
+        }
+#endif
+
         // the app renders from one thread and only when something changes, so the driver's
         // internal worker threads are just overhead (the NVIDIA driver made ~100 of them)
         UINT create_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
@@ -2161,9 +2258,14 @@ namespace
         create_flags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
 
-        static D3D_FEATURE_LEVEL const feature_levels[] = { D3D_FEATURE_LEVEL_11_1 };
+        static D3D_FEATURE_LEVEL const feature_levels[] = {
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        };
 
-        D3D_FEATURE_LEVEL feature_level{ D3D_FEATURE_LEVEL_11_1 };
+        D3D_FEATURE_LEVEL feature_level{ D3D_FEATURE_LEVEL_11_0 };
 
         uint32 num_feature_levels = (UINT)std::size(feature_levels);
 
@@ -2235,18 +2337,31 @@ namespace
         CHK_HR(d3d_device->CreateRasterizerState(&rasterizer_desc, &rasterizer_state));
         D3D_SET_NAME(rasterizer_state);
 
+        D3D11_BLEND_DESC blend_desc{};
+        blend_desc.RenderTarget[0].BlendEnable = TRUE;
+        blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        blend_desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        blend_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        blend_desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+        blend_desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        CHK_HR(d3d_device->CreateBlendState(&blend_desc, &blend_state));
+        D3D_SET_NAME(blend_state);
+
         // DirectWrite / Direct2D init
 
         CHK_HR(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(&d2d_factory)));
 
-        auto dwf = reinterpret_cast<IUnknown **>(dwrite_factory.ReleaseAndGetAddressOf());
-        CHK_HR(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), dwf));
+        CHK_HR(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
+                                   __uuidof(IDWriteFactory5),
+                                   reinterpret_cast<IUnknown **>(dwrite_factory.ReleaseAndGetAddressOf())));
 
         CHK_HR(font_context.Initialize(dwrite_factory.Get()));
 
         UINT const fontResourceIDs[] = { IDR_FONT_NOTO, IDR_FONT_ROBOTO };
 
-        CHK_HR(font_context.CreateFontCollection(fontResourceIDs, sizeof(fontResourceIDs), &font_collection));
+        CHK_HR(font_context.CreateFontCollection(fontResourceIDs, _countof(fontResourceIDs), &font_collection));
 
         dpi = get_window_dpi(window);
 
@@ -2268,10 +2383,14 @@ namespace
 
         ID3D11RenderTargetView *nullViews[] = { null };
         d3d_context->OMSetRenderTargets(static_cast<UINT>(std::size(nullViews)), nullViews, null);
-        d3d_context->Flush();
 
-        rendertarget_view.Reset();
+        text_fg_brush.Reset();
+        text_outline_brush.Reset();
+        text_bg_brush.Reset();
         d2d_render_target.Reset();
+        rendertarget_view.Reset();
+
+        d3d_context->Flush();
 
         const UINT client_width = static_cast<UINT>(window_width);
         const UINT client_height = static_cast<UINT>(window_height);
@@ -2327,10 +2446,14 @@ namespace
             swapChainDesc.Scaling = scaling_mode;
             swapChainDesc.Flags = swap_flags;
 
-            DXGI_SWAP_CHAIN_FULLSCREEN_DESC fsSwapChainDesc = {};
-            fsSwapChainDesc.Windowed = TRUE;
-
 #if USE_DIRECTCOMPOSITION
+            swapChainDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+            auto cleanup_dcomp = defer::deferred([&]() {
+                directcomposition_visual.Reset();
+                directcomposition_target.Reset();
+                directcomposition_device.Reset();
+                swap_chain.Reset();
+            });
             CHK_HR(dxgiFactory->CreateSwapChainForComposition(d3d_device.Get(), &swapChainDesc, NULL, &swap_chain));
 
             CHK_HR(DCompositionCreateDevice(NULL, IID_PPV_ARGS(&directcomposition_device)));
@@ -2339,6 +2462,7 @@ namespace
             CHK_HR(directcomposition_target->SetRoot(directcomposition_visual.Get()));
             CHK_HR(directcomposition_visual->SetContent(swap_chain.Get()));
             CHK_HR(directcomposition_device->Commit());
+            cleanup_dcomp.cancel();
 #else
             CHK_HR(
                 dxgiFactory->CreateSwapChainForHwnd(d3d_device.Get(), window, &swapChainDesc, NULL, NULL, &swap_chain));
@@ -2353,20 +2477,6 @@ namespace
 
         CHK_HR(d3d_device->CreateRenderTargetView(back_buffer.Get(), &desc, &rendertarget_view));
         D3D_SET_NAME(rendertarget_view);
-
-        D3D11_BLEND_DESC blend_desc{ 0 };
-
-        blend_desc.RenderTarget[0].BlendEnable = TRUE;
-        blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-        blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-        blend_desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-        blend_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-        blend_desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
-        blend_desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-        blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-
-        CHK_HR(d3d_device->CreateBlendState(&blend_desc, &blend_state));
-        D3D_SET_NAME(blend_state);
 
         // Direct 2D init
 
@@ -2434,11 +2544,13 @@ namespace
 
             CHK_HR(append_clipboard_to_buffer(f.bytes, cf_png));
 
-        } else if(IsClipboardFormatAvailable(CF_DIB)) {
+        } else if(IsClipboardFormatAvailable(CF_DIBV5) || IsClipboardFormatAvailable(CF_DIB)) {
+
+            UINT dib_fmt = IsClipboardFormatAvailable(CF_DIBV5) ? CF_DIBV5 : CF_DIB;
 
             f.bytes.resize(sizeof(BITMAPFILEHEADER));
 
-            CHK_HR(append_clipboard_to_buffer(f.bytes, CF_DIB));
+            CHK_HR(append_clipboard_to_buffer(f.bytes, dib_fmt));
 
             size_t const dib_size = f.bytes.size() - sizeof(BITMAPFILEHEADER);
             if(dib_size < sizeof(BITMAPINFOHEADER)) {
@@ -2462,12 +2574,15 @@ namespace
                 }
             }
             size_t colors = i.biClrUsed;
-            if(colors == 0 && i.biBitCount <= 8) {
+            if(colors == 0 && i.biBitCount >= 1 && i.biBitCount <= 8) {
                 colors = size_t{ 1 } << i.biBitCount;
+            }
+            if(offset > dib_size || colors > (dib_size - offset) / sizeof(RGBQUAD)) {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
             }
             offset += colors * sizeof(RGBQUAD);
 
-            if(offset > dib_size) {
+            if(f.bytes.size() > UINT32_MAX || sizeof(BITMAPFILEHEADER) + offset > UINT32_MAX) {
                 return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
             }
 
@@ -2479,16 +2594,19 @@ namespace
         }
 
         if(!f.bytes.empty()) {
-            clear_selection();
             f.filename = localize(IDS_CLIPBOARD_FILENAME);
             f.hresult = S_OK;
             f.index = -1;
             f.is_cache_load = true;
             f.view_count = 0;
             CHK_HR(image::decode(&f));
+            clear_selection();
             big_tiles.clear();
+            requested_file = null;
             clipboard_image_file = std::move(f);
             clipboard_image_file.img.pixels = clipboard_image_file.pixels.data();
+            clipboard_image_file.overview.pixels =
+                clipboard_image_file.overview_pixels.empty() ? null : clipboard_image_file.overview_pixels.data();
             return show_image(&clipboard_image_file);
         }
 
@@ -2501,9 +2619,16 @@ namespace
         if(fmt != 0) {
             std::vector<byte> buffer;
             CHK_HR(append_clipboard_to_buffer(buffer, fmt));
-            buffer.push_back(0);
-            buffer.push_back(0);
-            return file_dropper.on_drop_string(reinterpret_cast<wchar const *>(buffer.data()));
+            size_t wchar_count = buffer.size() / sizeof(wchar);
+            std::wstring text(wchar_count, L'\0');
+            if(wchar_count > 0) {
+                memcpy(text.data(), buffer.data(), wchar_count * sizeof(wchar));
+                size_t nul = text.find(L'\0');
+                if(nul != std::wstring::npos) {
+                    text.resize(nul);
+                }
+            }
+            return file_dropper.on_drop_string(text.c_str());
         }
         return S_OK;
     }
@@ -2553,9 +2678,11 @@ namespace
             results->hr = hr;
         }
 
-        // send the results to the window, it will forward them to the app
-        WaitForSingleObject(window_created_event, INFINITE);
-        SendMessage(window, app::WM_FOLDER_SCAN_COMPLETE, 0, reinterpret_cast<LPARAM>(results));
+        // post the results to the window (never SendMessage: avoids exit leak and open_clipboard re-entrancy)
+        if(!wait_window_or_quit() ||
+           !PostMessageW(window, app::WM_FOLDER_SCAN_COMPLETE, 0, reinterpret_cast<LPARAM>(results))) {
+            delete results;
+        }
 
         return hr;
     }
@@ -2717,7 +2844,7 @@ namespace
         if(new_file_cursor != current_file_cursor) {
             current_file_cursor = new_file_cursor;
             std::wstring const &name = current_folder_scan->files[current_file_cursor].name;
-            load_image(std::format(L"{}\\{}", current_folder_scan->path, name));
+            load_image(file::join_path(current_folder_scan->path, name));
         }
     }
 
@@ -2735,8 +2862,25 @@ namespace
         cache_reserved -= std::min(cache_reserved, f->reserved_size);
         f->reserved_size = 0;
 
+        auto erase_if_same = [&]() {
+            auto it = loading_files.find(f->filename);
+            if(it != loading_files.end() && it->second == f) {
+                loading_files.erase(it);
+            }
+        };
+
+        // discard decodes started under an old EXIF rotation setting
+        if(f->load_generation != load_generation) {
+            erase_if_same();
+            if(requested_file == f) {
+                requested_file = null;
+            }
+            delete f;
+            return;
+        }
+
         if(FAILED(f->hresult)) {
-            loading_files.erase(f->filename);
+            erase_if_same();
 
             // don't keep trying to prefetch it
             prefetch_sizes[f->filename] = 0;
@@ -2752,8 +2896,22 @@ namespace
             return;
         }
 
-        // transfer from loading to loaded
-        loading_files.erase(f->filename);
+        // transfer from loading to loaded (if an old stale entry shares the key, replace it cleanly)
+        erase_if_same();
+        image::image_file *replaced_current = null;
+        auto existing = loaded_files.find(f->filename);
+        if(existing != loaded_files.end() && existing->second != f) {
+            image::image_file *old = existing->second;
+            cache_in_use -= old->total_size();
+            loaded_files.erase(existing);
+            if(old == pinned_save_file) {
+                pinned_save_file_orphaned = true;
+            } else if(old == current_file) {
+                replaced_current = old;
+            } else {
+                delete old;
+            }
+        }
         loaded_files[f->filename] = f;
 
 
@@ -2772,7 +2930,13 @@ namespace
             f->is_cache_load = false;    // warm the cache for this file please
         }
 
+        if(replaced_current != null && current_file != replaced_current) {
+            delete replaced_current;
+        }
+
         bool is_cache_load = f->is_cache_load;
+
+        trim_cache();
 
         // if this image was displayed, cache some file around it
 
@@ -2782,10 +2946,32 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
+    // raw mouse input is only registered while zoom-dragging so desktop mouse movement
+    // doesn't permanently wake our message loop
+
+    bool raw_mouse_registered{ false };
+
+    void set_raw_mouse_input(bool enable)
+    {
+        if(enable == raw_mouse_registered) {
+            return;
+        }
+        RAWINPUTDEVICE rid{};
+        rid.usUsagePage = HID_USAGE_PAGE_GENERIC;
+        rid.usUsage = HID_USAGE_GENERIC_MOUSE;
+        rid.dwFlags = enable ? RIDEV_INPUTSINK : RIDEV_REMOVE;
+        rid.hwndTarget = enable ? window : null;
+        if(RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
+            raw_mouse_registered = enable;
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////
     // hide/show the cursor for zooming - only on transitions, ShowCursor() is a counter
 
     void hide_cursor()
     {
+        set_raw_mouse_input(true);
         if(!cursor_hidden) {
             ShowCursor(FALSE);
             cursor_hidden = true;
@@ -2794,6 +2980,7 @@ namespace
 
     void restore_cursor()
     {
+        set_raw_mouse_input(false);
         if(cursor_hidden) {
             ShowCursor(TRUE);
             cursor_hidden = false;
@@ -2835,7 +3022,7 @@ namespace
     {
         int mask = 1 << static_cast<int>(button);
         mouse_grab &= ~mask;
-        if(mouse_grab == 0) {
+        if(mouse_grab == 0 && GetCapture() == window) {
             ReleaseCapture();
         }
     }
@@ -2953,13 +3140,14 @@ namespace
         static auto got_paste = []() -> uint {
             UINT cf_png = RegisterClipboardFormatW(L"PNG");
             UINT cf_filename = RegisterClipboardFormatW(CFSTR_FILENAMEW);
-            bool can_paste = IsClipboardFormatAvailable(cf_png) || IsClipboardFormatAvailable(CF_DIB) ||
-                             IsClipboardFormatAvailable(cf_filename) || IsClipboardFormatAvailable(CF_UNICODETEXT);
+            bool can_paste = IsClipboardFormatAvailable(cf_png) || IsClipboardFormatAvailable(CF_DIBV5) ||
+                             IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(cf_filename) ||
+                             IsClipboardFormatAvailable(CF_UNICODETEXT);
             return can_paste ? 0 : MFS_DISABLED;
         };
 
         static std::unordered_map<UINT, std::function<uint()>> menu_process_table = {
-            { ID_COPY, got_selection },
+            { ID_COPY, got_image },
             { ID_PASTE, got_paste },
             { ID_SELECT_ALL, got_image },
             { ID_SELECT_NONE, got_image },
@@ -2976,6 +3164,11 @@ namespace
             { ID_ZOOM_SHRINKTOFIT, got_image },
             { ID_ZOOM_RESET, got_image },
             { ID_ZOOM_SELECTION, got_image },
+            { ID_ROTATE_CLOCKWISE, got_image },
+            { ID_ROTATE_COUNTER_CLOCKWISE, got_image },
+            { ID_FLIP_HORIZONTAL, got_image },
+            { ID_FLIP_VERTICAL, got_image },
+            { ID_RESET_TRANSFORM, got_image },
         };
 
         // scan the menu to enable/disable, add/remove checks and add hotkey info
@@ -3099,7 +3292,15 @@ namespace
 
             ignore_dpi_for_a_moment = true;
             SetWindowPlacement(window, &settings.window_placement);
+            SetWindowPos(window, null, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
             ignore_dpi_for_a_moment = false;
+
+            float new_dpi = get_window_dpi(window);
+            if(new_dpi != dpi) {
+                dpi = new_dpi;
+                (void)create_text_formats();
+                (void)create_resources();
+            }
         }
         settings_ui::new_settings_update();
     }
@@ -3261,6 +3462,7 @@ namespace
 
                     bool got_recent_files{ true };
                     if(FAILED(recent_files::get_files(recent_files_list))) {
+                        recent_files_list.clear();
                         recent_files_list.push_back(std::format(L"{}", localize(IDS_SCANNING_RECENT_FILES)));
                         got_recent_files = false;
                     }
@@ -3292,10 +3494,11 @@ namespace
                         DeleteMenu(menu, ID_RECENT_DUMMY, MF_BYCOMMAND);
                     }
 
+                    restore_cursor();
                     popup_menu_active = true;
                     TrackPopupMenu(popup_menu, TPM_RIGHTBUTTON, screen_pos.x, screen_pos.y, 0, window, null);
                     clear_message();
-                    app_timer.reset();
+                    timer_resync = true;
                     popup_menu_active = false;
                 }
             }
@@ -3308,6 +3511,7 @@ namespace
 
         } else if(btn == settings.select_button) {
 
+            selecting = false;
             if(grabbing_selection) {
                 clear_selection();
             } else {
@@ -3346,6 +3550,10 @@ namespace
     // delta is percent of current size (fractional: precision touchpads send small wheel deltas)
     void do_zoom(POINT pos, float delta)
     {
+        if(texture_width <= 0 || texture_height <= 0 || current_rect.w <= 0.0f || current_rect.h <= 0.0f) {
+            return;
+        }
+
         // get normalized position
         float px = (pos.x - current_rect.x) / current_rect.w;
         float py = (pos.y - current_rect.y) / current_rect.h;
@@ -3429,8 +3637,8 @@ namespace
 
         float scale = texture_width / new_target.w;
 
-        vec2 extra{ ((small_label_size.x * 2) + dpi_scale(12)) * scale,
-                    ((small_label_size.y * 2) + dpi_scale(6)) * scale };
+        vec2 extra{ dpi_scale(small_label_size.x * 2 + 12.0f) * scale,
+                    dpi_scale(small_label_size.y * 2 + 6.0f) * scale };
 
         // still wrong after 2nd calc_target but less wrong enough
         target_rect = calc_target(sub_point(tl, extra), add_point(extra, br));
@@ -3443,8 +3651,11 @@ namespace
 
     void center_in_window()
     {
-        target_rect.x = (window_width - current_rect.w) / 2.0f;
-        target_rect.y = (window_height - current_rect.h) / 2.0f;
+        if(current_file == null) {
+            return;
+        }
+        target_rect.x = (window_width - target_rect.w) / 2.0f;
+        target_rect.y = (window_height - target_rect.h) / 2.0f;
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -3452,7 +3663,7 @@ namespace
 
     HRESULT crop_to_selection()
     {
-        if(!select_active) {
+        if(!select_active || current_file == null) {
             return E_NOT_VALID_STATE;
         }
 
@@ -3468,37 +3679,40 @@ namespace
         CHK_HR(resize_buffer(pixels, pitch * height));
         image::copy_mapped(current_file->img, m, 0, 0, width, height, pixels.data(), pitch);
 
-        select_active = false;
+        image::image_file cropped;
+
+        cropped.is_clipboard = true;
+        cropped.pixels = std::move(pixels);
+        cropped.filename = localize(IDS_CROPPED_FILENAME);
+        cropped.hresult = S_OK;
+        cropped.index = -1;
+        cropped.is_cache_load = true;
+        cropped.view_count = 0;
+        cropped.orientation_pending = false;
+        cropped.exif_orientation = 1;
+        cropped.source_width = width;
+        cropped.source_height = height;
+        cropped.downscaled_on_load = false;
+
+        cropped.img.pixels = cropped.pixels.data();
+        cropped.img.width = width;
+        cropped.img.height = height;
+        cropped.img.row_pitch = static_cast<uint>(pitch);
+        cropped.img.has_alpha = current_file->img.has_alpha;
+
+        CHK_HR(image::make_overview(&cropped));
 
         big_tiles.clear();
+        requested_file = null;
 
-        image::image_file &f = clipboard_image_file;
-
-        f.is_clipboard = true;
-        f.bytes.clear();
-        f.pixels = std::move(pixels);
-        f.filename = localize(IDS_CROPPED_FILENAME);
-        f.hresult = S_OK;
-        f.index = -1;
-        f.is_cache_load = true;
-        f.view_count = 0;
-        f.orientation_pending = false;
-        f.exif_orientation = 1;
-        f.source_width = width;
-        f.source_height = height;
-        f.downscaled_on_load = false;
-
-        f.img.pixels = f.pixels.data();
-        f.img.width = width;
-        f.img.height = height;
-        f.img.row_pitch = static_cast<uint>(pitch);
-        f.img.has_alpha = current_file->img.has_alpha;
-
-        CHK_HR(image::make_overview(&f));
+        clipboard_image_file = std::move(cropped);
+        clipboard_image_file.img.pixels = clipboard_image_file.pixels.data();
+        clipboard_image_file.overview.pixels =
+            clipboard_image_file.overview_pixels.empty() ? null : clipboard_image_file.overview_pixels.data();
 
         clear_selection();
 
-        return show_image(&f);
+        return show_image(&clipboard_image_file);
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -3512,8 +3726,7 @@ namespace
                         float corner_radius,
                         float padding)
     {
-        corner_radius = dpi_scale(corner_radius);
-        padding = dpi_scale(padding);
+        // pos is in physical pixels; corner_radius and padding are in DIPs (D2D scales by render target DPI)
         pos.x = dpi_unscale(pos.x);
         pos.y = dpi_unscale(pos.y);
 
@@ -3524,8 +3737,8 @@ namespace
         CHK_HR(dwrite_factory->CreateTextLayout(text.c_str(),
                                                 (UINT32)text.size(),
                                                 format,
-                                                (float)window_width * 2,
-                                                (float)window_height * 2,
+                                                std::max(1.0f, dpi_unscale(static_cast<float>(window_width) * 2)),
+                                                std::max(1.0f, dpi_unscale(static_cast<float>(window_height) * 2)),
                                                 &text_layout));
 
         // work out baseline as a fraction of the height
@@ -3562,6 +3775,49 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
+    // sample the pixel under the current mouse cursor (returns RGBA hex text)
+
+    bool sample_cursor_pixel(vec2 &display_pos, std::wstring &out_rgba_text)
+    {
+        if(current_file == null || !current_file->is_decoded() || texture_width <= 0 || texture_height <= 0) {
+            return false;
+        }
+        vec2 p = clamp_to_texture(vec2::floor(screen_to_texture_pos(cur_mouse_pos)));
+        display_pos = p;
+
+        vec2 ts = sub_point(texture_size(), { 1, 1 });
+
+        bool fh = flip_horiz;
+        bool fv = flip_vert;
+
+        if(rotation == rotate_90 || rotation == rotate_270) {
+            std::swap(fh, fv);
+        }
+
+        vec2 texel_pos = p;
+
+        if(fh) {
+            texel_pos.x = ts.x - texel_pos.x;
+        }
+
+        if(fv) {
+            texel_pos.y = ts.y - texel_pos.y;
+        }
+
+        texel_pos = vec2::rotate(ts, texel_pos, rotation);
+
+        byte const *pixel{ null };
+        if(SUCCEEDED(current_file->img.get_pixel(static_cast<uint>(texel_pos.x), static_cast<uint>(texel_pos.y), pixel)) &&
+           pixel != null) {
+            // pixels are BGRA, show as RGBA
+            out_rgba_text = std::format(L"{:02X}{:02X}{:02X}{:02X}", pixel[2], pixel[1], pixel[0], pixel[3]);
+            return true;
+        }
+        out_rgba_text = L"????????";
+        return false;
+    }
+
+    //////////////////////////////////////////////////////////////////////
     // draw text overlays after drawing the image
 
     HRESULT draw_text_overlays()
@@ -3570,31 +3826,8 @@ namespace
 
         if(crosshairs_active) {
 
-            vec2 p = clamp_to_texture(vec2::floor(screen_to_texture_pos(cur_mouse_pos)));
-
-            vec2 ts = sub_point(texture_size(), { 1, 1 });
-
-            bool fh = flip_horiz;
-            bool fv = flip_vert;
-
-            if(rotation == rotate_90 || rotation == rotate_270) {
-                std::swap(fh, fv);
-            }
-
-            vec2 texel_pos = p;
-
-            if(fh) {
-                texel_pos.x = ts.x - texel_pos.x;
-            }
-
-            if(fv) {
-                texel_pos.y = ts.y - texel_pos.y;
-            }
-
-            texel_pos = vec2::rotate(ts, texel_pos, rotation);
-
-            byte const *pixel{ null };
-            (void)current_file->img.get_pixel(static_cast<uint>(texel_pos.x), static_cast<uint>(texel_pos.y), pixel);
+            vec2 p{};
+            (void)sample_cursor_pixel(p, rgb_pixel_text);
 
             vec2 half_texel = mul_point(texel_size(), { 0.5f, 0.5f });
             vec2 screen_pos = add_point(texture_to_screen_pos(p), half_texel);
@@ -3602,16 +3835,8 @@ namespace
             vec2 draw_pos = add_point(screen_pos, { -dpi_scale(label_pad * 4), -dpi_scale(label_pad * 2) });
 
             std::wstring text{ std::format(L"{},{}", p.x, p.y) };
-            // std::wstring text{ std::format(
-            //    L"After {},{} from Before {},{} ({})", texel_pos.x, texel_pos.y, p.x, p.y, (uint)rotation) };
             draw_string(text, label_format.Get(), draw_pos, { 1, 1 }, 1.0f, label_pad, label_pad);
 
-            // pixels are BGRA, show as RGBA
-            if(pixel != null) {
-                rgb_pixel_text = std::format(L"{:02X}{:02X}{:02X}{:02X}", pixel[2], pixel[1], pixel[0], pixel[3]);
-            } else {
-                rgb_pixel_text = L"????????";
-            }
             draw_pos = add_point(screen_pos, { dpi_scale(label_pad * 4), -dpi_scale(label_pad * 2) });
 
             draw_string(rgb_pixel_text, label_format.Get(), draw_pos, { 0, 1 }, 1.0f, label_pad, label_pad);
@@ -3639,7 +3864,7 @@ namespace
 
         if(!current_message.empty()) {
 
-            float elapsed = static_cast<float>(app_timer.wall_time() - message_timestamp);
+            float elapsed = static_cast<float>(message_elapsed_seconds());
 
             float message_alpha{ 0 };
 
@@ -3652,6 +3877,8 @@ namespace
                 message_alpha = elapsed / std::max(0.1f, static_cast<float>(message_fade_time));
 
                 message_alpha = 1 - powf(message_alpha, 16);
+            } else {
+                current_message.clear();
             }
 
             if(message_alpha > 0.0f) {
@@ -3663,8 +3890,8 @@ namespace
                             pos,
                             { 0.0f, 1.0f },
                             message_alpha,
-                            dpi_scale(3.0f),
-                            dpi_scale(3.0f));
+                            3.0f,
+                            3.0f);
             }
         }
 
@@ -3732,6 +3959,9 @@ namespace
         // still trying to get a device back after losing it?
 
         if(device_retry_pending) {
+            if(GetTickCount64() < device_retry_after_ms) {
+                return S_OK;
+            }
             CHK_HR(recover_from_device_lost(E_PENDING));
             if(device_retry_pending) {
                 return S_OK;
@@ -3746,6 +3976,10 @@ namespace
 
         if(rendertarget_view.Get() == null) {
             CHK_HR(create_resources());
+        }
+
+        if(device_retry_pending || d3d_context.Get() == null || rendertarget_view.Get() == null) {
+            return S_OK;
         }
 
         // setup rendertarget and viewport
@@ -3830,7 +4064,18 @@ namespace
             r.w = std::floor(r.w);
             r.h = std::floor(r.h);
 
-            draw_rectangle(r, viewport);
+            auto check_draw = [](HRESULT draw_hr) -> HRESULT {
+                if(is_device_lost(draw_hr)) {
+                    return recover_from_device_lost(draw_hr);
+                }
+                return draw_hr;
+            };
+
+            HRESULT draw_hr = draw_rectangle(r, viewport);
+            if(is_device_lost(draw_hr)) {
+                return recover_from_device_lost(draw_hr);
+            }
+            CHK_HR(draw_hr);
 
             // full resolution tiles over the overview if the image is too big for one texture
 
@@ -3841,14 +4086,22 @@ namespace
             tile_view.texture_transform = shader.texture_transform;
             tile_view.rotated = rotation == rotate_90 || rotation == rotate_270;
 
-            CHK_HR(big_tiles.update(d3d_device.Get(), d3d_context.Get(), tile_view, tile_draw_list));
+            HRESULT tile_hr = big_tiles.update(d3d_device.Get(), d3d_context.Get(), tile_view, tile_draw_list);
+            if(is_device_lost(tile_hr)) {
+                return recover_from_device_lost(tile_hr);
+            }
+            CHK_HR(tile_hr);
 
             if(!tile_draw_list.empty()) {
                 matrix image_transform = shader.texture_transform;
                 for(auto const &item : tile_draw_list) {
                     shader.texture_transform = item.texture_transform;
                     d3d_context->PSSetShaderResources(0, 1, &item.srv);
-                    draw_rectangle(item.screen_rect, viewport);
+                    HRESULT item_hr = draw_rectangle(item.screen_rect, viewport);
+                    if(is_device_lost(item_hr)) {
+                        return recover_from_device_lost(item_hr);
+                    }
+                    CHK_HR(item_hr);
                 }
                 shader.texture_transform = image_transform;
                 d3d_context->PSSetShaderResources(0, 1, image_texture_view.GetAddressOf());
@@ -3864,7 +4117,7 @@ namespace
 
             if(!select_active) {
                 tl = vec2{ 0, 0 };
-                br = texture_size();
+                br = sub_point(texture_size(), { 1.0f, 1.0f });
                 select_color = 0x00000000;
             }
 
@@ -3875,7 +4128,7 @@ namespace
                 copy_flash_timer.update();
                 double since = copy_flash_timer.wall_time();
 
-                if(since <= select_flash_time) {
+                if(select_flash_time > 0.0 && since <= select_flash_time) {
 
                     draw_selection = true;
                     int lerp = static_cast<int>((since / select_flash_time) * 255.0);
@@ -3903,7 +4156,10 @@ namespace
 
                 shader.colors[0] = color_from_uint32(select_color);
 
-                CHK_HR(draw_rectangle({ tl.x, tl.y, br.x - tl.x, br.y - tl.y }, viewport));
+                CHK_HR(check_draw(draw_rectangle({ tl.x, tl.y, br.x - tl.x, br.y - tl.y }, viewport)));
+                if(device_retry_pending || d3d_context.Get() == null) {
+                    return S_OK;
+                }
 
                 if(select_active) {
 
@@ -3926,19 +4182,35 @@ namespace
 
                     // top
                     rect_f horiz{ tl.x - bw, tl.y - bw, (br.x - tl.x) + bw * 2.0f, bw };
-                    CHK_HR(draw_rectangle(horiz, viewport));
+                    HRESULT hr_outline = draw_rectangle(horiz, viewport);
+                    if(is_device_lost(hr_outline)) {
+                        return recover_from_device_lost(hr_outline);
+                    }
+                    CHK_HR(hr_outline);
 
                     // bottom
                     horiz.y = br.y;
-                    CHK_HR(draw_rectangle(horiz, viewport));
+                    hr_outline = draw_rectangle(horiz, viewport);
+                    if(is_device_lost(hr_outline)) {
+                        return recover_from_device_lost(hr_outline);
+                    }
+                    CHK_HR(hr_outline);
 
                     // left
-                    rect_f vert{ vert.x = tl.x - bw, tl.y, bw, br.y - tl.y };
-                    CHK_HR(draw_rectangle(vert, viewport));
+                    rect_f vert{ tl.x - bw, tl.y, bw, br.y - tl.y };
+                    hr_outline = draw_rectangle(vert, viewport);
+                    if(is_device_lost(hr_outline)) {
+                        return recover_from_device_lost(hr_outline);
+                    }
+                    CHK_HR(hr_outline);
 
                     // right
                     vert.x = br.x;
-                    CHK_HR(draw_rectangle(vert, viewport));
+                    hr_outline = draw_rectangle(vert, viewport);
+                    if(is_device_lost(hr_outline)) {
+                        return recover_from_device_lost(hr_outline);
+                    }
+                    CHK_HR(hr_outline);
                 }
             }
 
@@ -3971,16 +4243,28 @@ namespace
 
                 // horizontal across the whole screen
                 rect_f horiz{ 0, c.y - hbw, static_cast<float>(window_width), bw };
-                CHK_HR(draw_rectangle(horiz, viewport));
+                HRESULT hr_xhair = draw_rectangle(horiz, viewport);
+                if(is_device_lost(hr_xhair)) {
+                    return recover_from_device_lost(hr_xhair);
+                }
+                CHK_HR(hr_xhair);
 
                 // top vertical bit
                 rect_f vert{ c.x - hbw, 0, bw, c.y - hbw };
-                CHK_HR(draw_rectangle(vert, viewport));
+                hr_xhair = draw_rectangle(vert, viewport);
+                if(is_device_lost(hr_xhair)) {
+                    return recover_from_device_lost(hr_xhair);
+                }
+                CHK_HR(hr_xhair);
 
-                // botton vertical bit
+                // bottom vertical bit
                 vert.y = c.y + hbw;
                 vert.h = window_height - vert.y;
-                CHK_HR(draw_rectangle(vert, viewport));
+                hr_xhair = draw_rectangle(vert, viewport);
+                if(is_device_lost(hr_xhair)) {
+                    return recover_from_device_lost(hr_xhair);
+                }
+                CHK_HR(hr_xhair);
             }
         }
 
@@ -4043,9 +4327,11 @@ namespace
         }
 
         // banner message fading out (+ a little so the last, fully transparent, frame gets drawn)
-        if(!current_message.empty() && message_fade_time > 0 &&
-           (app_timer.wall_time() - message_timestamp) < (message_fade_time + 0.1)) {
-            return "message_fade";
+        if(!current_message.empty() && message_fade_time > 0) {
+            if(message_elapsed_seconds() < (message_fade_time + 0.1)) {
+                return "message_fade";
+            }
+            current_message.clear();
         }
 
         // marching ants
@@ -4077,7 +4363,7 @@ namespace
     HRESULT update()
     {
         // TODO (chs): allow crosshairs on another key
-        crosshairs_active = current_file != null && (GetKeyState(VK_MENU) & 0x8000) != 0;
+        crosshairs_active = current_file != null && app_active && (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
 
         app_timer.update();
 
@@ -4135,7 +4421,7 @@ namespace
             }
         }
 
-        if(rendertarget_view.Get() != null) {
+        if(rendertarget_view.Get() != null || device_retry_pending) {
             CHK_HR(render());
         }
 
@@ -4149,18 +4435,18 @@ namespace
     //////////////////////////////////////////////////////////////////////
     // if the image was too big to keep at full resolution, saving would lose resolution
 
-    bool confirm_save_downscaled()
+    bool confirm_save_downscaled(image::image_file const *f = current_file)
     {
-        if(current_file == null || !current_file->downscaled_on_load) {
+        if(f == null || !f->downscaled_on_load) {
             return true;
         }
         // TODO (chs): localize
         std::wstring msg = std::format(L"This image was too large to keep at full resolution ({}x{}), "
                                        L"it was reduced to {}x{} when loaded.\r\n\r\nSave the reduced image?",
-                                       current_file->source_width,
-                                       current_file->source_height,
-                                       current_file->img.width,
-                                       current_file->img.height);
+                                       f->source_width,
+                                       f->source_height,
+                                       f->img.width,
+                                       f->img.height);
         return message_box(window, msg, MB_YESNO | MB_ICONQUESTION) == IDYES;
     }
 
@@ -4177,8 +4463,8 @@ namespace
             }
             prefetch_sizes.erase(it->first);
             image::image_file *f = it->second;
-            if(f == current_file) {
-                // still showing it, drop it when something else is shown
+            if(f == current_file || f == pinned_save_file) {
+                // still showing or saving it, drop it when it isn't needed
                 f->stale = true;
             } else {
                 LOG_DEBUG(L"Dropping cached {} (saved over)", f->filename);
@@ -4191,17 +4477,17 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
-    // save the current image (with current flip/rotate applied)
+    // save a specific image_file (with a captured flip/rotate mapping)
 
-    HRESULT save_current_image(std::wstring const &filename)
+    HRESULT save_image_file(image::image_file const *f, image::pixel_mapping const &m, std::wstring const &filename)
     {
-        if(current_file == null) {
+        if(f == null) {
             return E_NOT_VALID_STATE;
         }
         // where the pixels came from a file (not the clipboard or a crop) copy what metadata we can
-        std::vector<byte> const *source = current_file->bytes.empty() ? null : &current_file->bytes;
+        std::vector<byte> const *source = f->bytes.empty() ? null : &f->bytes;
 
-        CHK_HR(image::save(filename, current_file->img, display_mapping(), source));
+        CHK_HR(image::save(filename, f->img, m, source));
 
         forget_cached_file(filename);
 
@@ -4210,6 +4496,17 @@ namespace
         recent_files::add(filename, now);
         set_message(std::format(L"{} {}", localize(IDS_SAVED_FILE), filename), 5);
         return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // save the current image (with current flip/rotate applied)
+
+    HRESULT save_current_image(std::wstring const &filename)
+    {
+        if(current_file == null) {
+            return E_NOT_VALID_STATE;
+        }
+        return save_image_file(current_file, display_mapping(), filename);
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -4231,11 +4528,13 @@ namespace
             on_copy();
             break;
 
-        case ID_COPY_RGB:
-            if(crosshairs_active && SUCCEEDED(copy_string_to_clipboard(rgb_pixel_text))) {
+        case ID_COPY_RGB: {
+            vec2 pos{};
+            if(current_file != null && sample_cursor_pixel(pos, rgb_pixel_text) &&
+               SUCCEEDED(copy_string_to_clipboard(rgb_pixel_text))) {
                 set_message(std::format(L"{} {}", localize(IDS_COPIED), rgb_pixel_text), 3);
             }
-            break;
+        } break;
 
         case ID_ZOOM_RESET:
             reset_zoom(settings.zoom_mode);
@@ -4245,9 +4544,12 @@ namespace
             center_in_window();
             break;
 
-        case ID_SELECT_CROP:
-            crop_to_selection();
-            break;
+        case ID_SELECT_CROP: {
+            HRESULT hr = crop_to_selection();
+            if(FAILED(hr) && hr != E_NOT_VALID_STATE) {
+                set_message(std::format(L"{}: {}", localize(IDS_ERROR), windows_error_message(hr)), 5);
+            }
+        } break;
 
         case ID_SELECT_ALL:
             select_all();
@@ -4345,16 +4647,32 @@ namespace
 
         case ID_FILE_SAVE: {
 
-            if(current_file != null) {
+            if(current_file != null && pinned_save_file == null) {
+                // pin the target image + its display transform so async loads arriving while
+                // the modal Save dialog is open cannot swap or evict it mid-save
+                image::image_file *target = current_file;
+                image::pixel_mapping mapping = display_mapping();
+                pinned_save_file = target;
+                pinned_save_file_orphaned = false;
+                DEFER({
+                    image::image_file *to_delete = null;
+                    if(pinned_save_file_orphaned && pinned_save_file != &clipboard_image_file) {
+                        to_delete = pinned_save_file;
+                    }
+                    pinned_save_file = null;
+                    pinned_save_file_orphaned = false;
+                    delete to_delete;
+                });
+
                 std::wstring filename;
-                if(!current_file->is_clipboard) {
-                    filename = current_file->filename;
+                if(!target->is_clipboard) {
+                    filename = target->filename;
                 }
                 std::wstring chosen_filename;
                 if(SUCCEEDED(dialog::save_file(window, filename, chosen_filename)) &&
-                   confirm_save_downscaled()) {
+                   confirm_save_downscaled(target)) {
 
-                    HRESULT hr = save_current_image(chosen_filename);
+                    HRESULT hr = save_image_file(target, mapping, chosen_filename);
                     if(FAILED(hr)) {
                         std::wstring msg = std::format(L"{}\r\n\r\n{}\r\n\r\n{}",
                                                        localize(IDS_CANT_SAVE_FILE),
@@ -4371,7 +4689,7 @@ namespace
             break;
 
         case ID_FILE_SETTINGS:
-            settings_ui::show_settings_dialog(window, IDD_DIALOG_SETTINGS_MAIN);
+            settings_ui::show_settings_dialog(window, IDD_DIALOG_SETTINGS_SETTINGS);
             break;
 
         case ID_EXIT:
@@ -4404,13 +4722,6 @@ namespace
         }
 
         window = hwnd;
-
-        RAWINPUTDEVICE Rid[1];
-        Rid[0].usUsagePage = HID_USAGE_PAGE_GENERIC;
-        Rid[0].usUsage = HID_USAGE_GENERIC_MOUSE;
-        Rid[0].dwFlags = RIDEV_INPUTSINK;
-        Rid[0].hwndTarget = hwnd;
-        RegisterRawInputDevices(Rid, 1, sizeof(Rid[0]));
 
         // if we have a saved windowplacement and we're not in fullscreen mode
 
@@ -4457,13 +4768,13 @@ namespace
 
     UINT OnNCCalcSize(HWND hwnd, BOOL fCalcValidRects, NCCALCSIZE_PARAMS *lpcsp)
     {
-        FORWARD_WM_NCCALCSIZE(hwnd, fCalcValidRects, lpcsp, DefWindowProcA);
+        FORWARD_WM_NCCALCSIZE(hwnd, fCalcValidRects, lpcsp, DefWindowProcW);
 
         RECT const &new_client_rect = lpcsp->rgrc[0];
 
         // if starting window maximized, ignore the first wm_nccalcsize, it's got bogus dimensions
 
-        if(!(frame_count == 0 && settings.window_placement.showCmd == SW_SHOWMAXIMIZED)) {
+        if(!(frame_count == 0 && !settings.fullscreen && settings.window_placement.showCmd == SW_SHOWMAXIMIZED)) {
 
             int new_width = rect_width(new_client_rect);
             int new_height = rect_height(new_client_rect);
@@ -4566,7 +4877,7 @@ namespace
             SetCursor(current_mouse_cursor);
             return TRUE;
         }
-        return FORWARD_WM_SETCURSOR(hwnd, hwndCursor, codeHitTest, msg, DefWindowProcA);
+        return FORWARD_WM_SETCURSOR(hwnd, hwndCursor, codeHitTest, msg, DefWindowProcW);
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -4582,7 +4893,7 @@ namespace
             if(s_minimized) {
                 s_minimized = false;
                 if(s_in_suspend) {
-                    app_timer.reset();
+                    timer_resync = true;
                 }
                 s_in_suspend = false;
             }
@@ -4638,8 +4949,8 @@ namespace
             case shift_snap_axis_t::none: {
                 int xd = cur_mouse_pos.x - shift_mouse_pos.x;
                 int yd = cur_mouse_pos.y - shift_mouse_pos.y;
-                float distance = dpi_scale(sqrtf((float)(xd * xd + yd * yd)));
-                if(distance > axis_snap_radius) {
+                float distance = sqrtf((float)(xd * xd + yd * yd));
+                if(distance > dpi_scale(axis_snap_radius)) {
                     snap_axis = (std::abs(xd) > std::abs(yd)) ? shift_snap_axis_t::y : shift_snap_axis_t::x;
                 }
             } break;
@@ -4873,6 +5184,7 @@ namespace
             LOG_DEBUG(L"Mouse buttons abandoned ({:x})", mouse_grab);
         }
         if(get_mouse_buttons(settings.select_button)) {
+            selecting = false;
             drag_selection = false;
             grabbing_selection = false;
             normalize_selection();
@@ -4885,9 +5197,11 @@ namespace
 
     void OnActivateApp(HWND hwnd, BOOL fActivate, DWORD dwThreadId)
     {
+        app_active = fActivate != FALSE;
         if(fActivate) {
             snap_mode = snap_mode_t::none;
         } else {
+            crosshairs_active = false;
             abandon_mouse_buttons();
             if(GetCapture() == window) {
                 ReleaseCapture();
@@ -4899,6 +5213,10 @@ namespace
 
     void OnDestroy(HWND hwnd)
     {
+        automation::on_window_destroyed();
+
+        set_raw_mouse_input(false);
+
         // tile workers read the current image's pixels
         big_tiles.shutdown();
 
@@ -4915,6 +5233,11 @@ namespace
                     (settings.window_placement.flags & WPF_RESTORETOMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
             }
         }
+        MSG m;
+        while(PeekMessageW(&m, hwnd, app::WM_NEW_SETTINGS, app::WM_NEW_SETTINGS, PM_REMOVE)) {
+            delete reinterpret_cast<settings_t *>(m.lParam);
+        }
+
         PostQuitMessage(0);
     }
 
@@ -4964,12 +5287,18 @@ namespace
     void OnInput(HWND hwnd, HRAWINPUT input)
     {
         UINT dwSize = sizeof(RAWINPUT);
-        static BYTE lpb[sizeof(RAWINPUT)];
-        GetRawInputData(input, RID_INPUT, lpb, &dwSize, sizeof(RAWINPUTHEADER));
-        RAWINPUT *raw = (RAWINPUT *)lpb;
-        if(raw->header.dwType == RIM_TYPEMOUSE && get_mouse_buttons(settings.zoom_button) && !popup_menu_active) {
+        BYTE lpb[sizeof(RAWINPUT)]{};
+        if(GetRawInputData(input, RID_INPUT, lpb, &dwSize, sizeof(RAWINPUTHEADER)) == static_cast<UINT>(-1)) {
+            return;
+        }
+        RAWINPUT *raw = reinterpret_cast<RAWINPUT *>(lpb);
+        if(raw->header.dwType == RIM_TYPEMOUSE && (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 &&
+           get_mouse_buttons(settings.zoom_button) && !popup_menu_active) {
             int delta_y = static_cast<int>(raw->data.mouse.lLastY);
-            do_zoom(mouse_click[settings.zoom_button], static_cast<float>(std::clamp(-delta_y, -4, 4)));
+            if(delta_y != 0) {
+                do_zoom(mouse_click[settings.zoom_button], static_cast<float>(std::clamp(-delta_y, -4, 4)));
+                redraw_requested = true;
+            }
         }
     }
 
@@ -5001,7 +5330,7 @@ namespace
         case PBT_APMRESUMESUSPEND:
             if(!s_minimized) {
                 if(s_in_suspend) {
-                    app_timer.reset();
+                    timer_resync = true;
                 }
                 s_in_suspend = false;
             }
@@ -5034,8 +5363,8 @@ namespace
 
     void OnSysCommand(HWND hwnd, UINT cmd, int x, int y)
     {
-        if(cmd != SC_KEYMENU || y > 0) {
-            FORWARD_WM_SYSCOMMAND(hwnd, cmd, x, y, DefWindowProcA);
+        if((cmd & 0xFFF0) != SC_KEYMENU || x > 0) {
+            FORWARD_WM_SYSCOMMAND(hwnd, cmd, x, y, DefWindowProcW);
         }
     }
 
@@ -5373,7 +5702,7 @@ namespace
                 .add_raw("loading", json_array(loading))
                 .add_raw("requested_file", requested_file ? json_string(requested_file->filename) : "null");
 
-            double message_age = app_timer.wall_time() - message_timestamp;
+            double message_age = current_message.empty() ? 0.0 : message_elapsed_seconds();
             json_object msg;
             msg.add("text", current_message).add("fade_time", message_fade_time).add("age_s", message_age);
 
@@ -5792,6 +6121,8 @@ namespace
 
             if(cmd == L"simulate_device_lost") {
                 // next Present() reports DXGI_ERROR_DEVICE_REMOVED, exercising the recovery path
+                // optional arg: fail N subsequent create_device() calls to test the retry loop
+                simulate_device_fail_count = args.size() > 1 ? std::max(0, _wtoi(args[1].c_str())) : 0;
                 simulate_device_lost = true;
                 HRESULT hr = render();
                 if(FAILED(hr)) {
@@ -6114,6 +6445,8 @@ namespace
             settings.fullscreen = old_settings.fullscreen;
             settings.window_placement = old_settings.window_placement;
             settings.fullscreen_rect = old_settings.fullscreen_rect;
+            settings.first_run = old_settings.first_run;
+            settings.last_file_loaded = old_settings.last_file_loaded;
             delete new_settings;
             on_new_settings(old_settings);
         } break;
@@ -6197,6 +6530,10 @@ namespace
         int answer = message_box(window, L"Apply EXIF orientation transform?", MB_YESNO | MB_ICONQUESTION);
         exif_prompt_active = false;
 
+        if(!IsWindow(window)) {
+            return;
+        }
+
         if(answer == IDYES) {
 
             // the modal loop may have changed or freed things, so find the file again
@@ -6219,6 +6556,9 @@ namespace
                 HRESULT hr = image::apply_orientation(f);
                 if(FAILED(hr)) {
                     LOG_ERROR(L"Can't apply EXIF orientation to {}: {}", filename, windows_error_message(hr));
+                    if(f == current_file) {
+                        big_tiles.set_image(f->img, actual_texture_width, actual_texture_height);
+                    }
                 } else if(f == current_file) {
                     (void)show_image(f);
                 }
@@ -6247,7 +6587,7 @@ namespace
         ComPtr<ID3D11Texture2D> new_texture;
         ComPtr<ID3D11ShaderResourceView> new_srv;
 
-        if(d3d_device.Get() == null) {
+        if(SUCCEEDED(hr) && d3d_device.Get() == null) {
             hr = create_device();
         }
 
@@ -6301,7 +6641,11 @@ namespace
             if(found != loaded_files.end() && found->second == previous) {
                 cache_in_use -= previous->total_size();
                 loaded_files.erase(found);
-                delete previous;
+                if(previous == pinned_save_file) {
+                    pinned_save_file_orphaned = true;
+                } else {
+                    delete previous;
+                }
             }
         }
 
@@ -6361,7 +6705,7 @@ namespace
 
             reset_transform();
 
-            app_timer.reset();
+            timer_resync = true;
 
             setup_window_text();
 
@@ -6452,10 +6796,19 @@ namespace
 
         // OLE (rather than just COM) for drag and drop
         CHK_HR(OleInitialize(null));
+        DEFER({
+            OleUninitialize();
+            if(instance_mutex != null) {
+                ReleaseMutex(instance_mutex);
+                CloseHandle(instance_mutex);
+                instance_mutex = null;
+            }
+        });
+        DEFER(automation::stop());
 
         CHK_HR(imageview::get_is_process_elevated(app::is_elevated));
 
-        image::init_filetypes();
+        CHK_HR(image::init_filetypes());
 
         main_stopwatch.report(L"init_filetypes");
 
@@ -6521,6 +6874,7 @@ namespace
         main_stopwatch.report(L"reuse_window");
 
         recent_files::init();
+        DEFER(recent_files::wait_for_recent_files());
 
         main_stopwatch.report(L"recent_files::init");
 
@@ -6547,13 +6901,25 @@ namespace
 
         // load/create/init some things
 
-        window_created_event = CreateEvent(null, true, false, null);
+        CHK_NULL(window_created_event = CreateEventW(null, true, false, null));
+        DEFER({
+            CloseHandle(window_created_event);
+            window_created_event = null;
+        });
 
         current_mouse_cursor = LoadCursor(null, IDC_ARROW);
 
-        CHK_NULL(quit_event = CreateEvent(null, true, false, null));
+        CHK_NULL(quit_event = CreateEventW(null, true, false, null));
+        DEFER({
+            CloseHandle(quit_event);
+            quit_event = null;
+        });
 
         CHK_HR(thread_pool.init());
+        DEFER({
+            SetEvent(quit_event);
+            thread_pool.cleanup();
+        });
 
         CHK_HR(thread_pool.create_thread_with_message_pump(&scanner_thread_id, []() { scanner_function(); }));
 
@@ -6606,6 +6972,11 @@ namespace
                                         null,
                                         app::instance,
                                         null));
+        DEFER({
+            if(window != null && IsWindow(window)) {
+                DestroyWindow(window);
+            }
+        });
 
         CHK_HR(big_tiles.init(hwnd, app::WM_TILE_READY));
 
@@ -6659,7 +7030,12 @@ namespace
             DWORD wait_ms = 0;
 
             if(device_retry_pending) {
-                wait_ms = 250;
+                uint64 now = GetTickCount64();
+                if(now < device_retry_after_ms) {
+                    wait_ms = static_cast<DWORD>(std::min<uint64>(device_retry_after_ms - now, 250));
+                } else {
+                    wait_ms = 0;
+                }
             } else if(!redraw_requested) {
                 if(!animating) {
                     wait_ms = INFINITE;
@@ -6692,9 +7068,10 @@ namespace
             }
         }
 
-        // window has been destroyed, save settings and clean up
-
-        automation::stop();
+        // ensure the window is destroyed before saving settings / tearing down OLE & threads
+        if(window != null && IsWindow(window)) {
+            DestroyWindow(window);
+        }
 
         if(!settings_purged) {
 
@@ -6705,28 +7082,18 @@ namespace
             }
         }
 
-        SetEvent(quit_event);
+        return S_OK;
+    }
 
-        recent_files::wait_for_recent_files();
+    //////////////////////////////////////////////////////////////////////
 
-        thread_pool.cleanup();
-
-        CloseHandle(quit_event);
-        CloseHandle(window_created_event);
-
-        OleUninitialize();
-
-        // let the next instance (maybe the relaunched one) be the one
-
-        if(instance_mutex != null) {
-            ReleaseMutex(instance_mutex);
-            CloseHandle(instance_mutex);
-            instance_mutex = null;
-        }
-
-        // if relaunching as admin, do it last thing
-
+    void maybe_relaunch_as_admin()
+    {
         if(relaunch_as_admin) {
+            std::wstring exe_path;
+            if(FAILED(get_app_filename(exe_path)) || exe_path.empty()) {
+                return;
+            }
             std::wstring args;
             int argc = 0;
             LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -6738,10 +7105,9 @@ namespace
                     }
                     args += std::format(L"\"{}\"", argv[i]);
                 }
-                ShellExecuteW(null, L"runas", argv[0], args.c_str(), 0, SW_SHOWNORMAL);
             }
+            ShellExecuteW(null, L"runas", exe_path.c_str(), args.c_str(), 0, SW_SHOWNORMAL);
         }
-        return S_OK;
     }
 }
 
@@ -6749,6 +7115,7 @@ namespace
 
 int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPSTR lpCmdLine, _In_ int nShowCmd)
 {
-    main();
+    (void)main();
+    maybe_relaunch_as_admin();
     return 0;
 }

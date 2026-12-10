@@ -21,9 +21,9 @@ HRESULT create_shell_item_from_object(IUnknown *punk, REFIID riid, void **ppv)
     CHK_HR(punk->QueryInterface(IID_PPV_ARGS(&pdo)));
     DEFER(pdo->Release());
 
-    CLIPFORMAT g_cfURL = 0;
+    static CLIPFORMAT g_cfURL = 0;
     FORMATETC fmte = { get_clipboard_format(&g_cfURL, CFSTR_SHELLURL), NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
-    STGMEDIUM medium;
+    STGMEDIUM medium{};
     CHK_HR(pdo->GetData(&fmte, &medium));
 
     auto cleanup = SCOPED[&]()
@@ -31,14 +31,29 @@ HRESULT create_shell_item_from_object(IUnknown *punk, REFIID riid, void **ppv)
         ReleaseStgMedium(&medium);
     };
 
+    if(medium.tymed != TYMED_HGLOBAL || medium.hGlobal == null) {
+        return E_FAIL;
+    }
+
+    size_t buf_size = GlobalSize(medium.hGlobal);
+    if(buf_size == 0) {
+        return HRESULT_FROM_WIN32(ERROR_CANTREAD);
+    }
+
     PCSTR pszURL = (PCSTR)GlobalLock(medium.hGlobal);
     if(pszURL == null) {
         return HRESULT_FROM_WIN32(ERROR_CANTREAD);
     }
     DEFER(GlobalUnlock(medium.hGlobal));
 
+    size_t url_len = strnlen(pszURL, buf_size);
+    if(url_len == 0 || url_len >= 2048) {
+        return HRESULT_FROM_WIN32(ERROR_ILLEGAL_CHARACTER);
+    }
+    std::string url_copy(pszURL, url_len);
+
     WCHAR szURL[2048];
-    if(SHAnsiToUnicode(pszURL, szURL, ARRAYSIZE(szURL)) == 0) {
+    if(SHAnsiToUnicode(url_copy.c_str(), szURL, ARRAYSIZE(szURL)) == 0) {
         return HRESULT_FROM_WIN32(ERROR_ILLEGAL_CHARACTER);
     }
 
@@ -61,6 +76,10 @@ CLIPFORMAT get_clipboard_format(CLIPFORMAT *pcf, PCWSTR pszForamt)
 
 HRESULT set_blob(IDataObject *pdtobj, CLIPFORMAT cf, const void *pvBlob, UINT cbBlob)
 {
+    if(pdtobj == null) {
+        return E_INVALIDARG;
+    }
+
     void *pv;
 
     CHK_NULL(pv = GlobalAlloc(GPTR, cbBlob));
@@ -89,6 +108,9 @@ HRESULT set_blob(IDataObject *pdtobj, CLIPFORMAT cf, const void *pvBlob, UINT cb
 
 void set_drop_tip(IDataObject *pdtobj, DROPIMAGETYPE type, PCWSTR pszMsg, PCWSTR pszInsert)
 {
+    if(pdtobj == null) {
+        return;
+    }
     DROPDESCRIPTION dd = { type };
     StringCchCopyW(dd.szMessage, ARRAYSIZE(dd.szMessage), pszMsg);
     StringCchCopyW(dd.szInsert, ARRAYSIZE(dd.szInsert), pszInsert ? pszInsert : L"");

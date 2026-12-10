@@ -113,11 +113,14 @@ namespace
                 total_height += s->current_height;
             }
 
-            // set scrollbars based on total height
+            // set scrollbars based on total height, then re-read client width in case the scrollbar toggled
 
             int tab_width = rect_width(tab_rect);
 
             update_scrollbars(settings_scrollpos, hwnd, tab_rect, SIZE{ tab_width, total_height });
+
+            GetClientRect(hwnd, &tab_rect);
+            tab_width = rect_width(tab_rect);
 
             // scroll so required section is within view
 
@@ -154,12 +157,19 @@ namespace
 
                 int height = s->current_height;
 
-                DeferWindowPos(dwp, s->window, null, xpos, ypos, tab_width, height, SWP_NOZORDER | SWP_SHOWWINDOW);
+                if(dwp != null) {
+                    dwp = DeferWindowPos(dwp, s->window, null, xpos, ypos, tab_width, height, SWP_NOZORDER | SWP_SHOWWINDOW);
+                }
+                if(dwp == null) {
+                    SetWindowPos(s->window, null, xpos, ypos, tab_width, height, SWP_NOZORDER | SWP_SHOWWINDOW);
+                }
 
                 ypos += height;
             }
 
-            EndDeferWindowPos(dwp);
+            if(dwp != null) {
+                EndDeferWindowPos(dwp);
+            }
 
             // if still need more expanding/contracting, set a timer to get it done
 
@@ -206,10 +216,17 @@ namespace
     //////////////////////////////////////////////////////////////////////
     // SETTINGS container \ WM_MOUSEWHEEL
 
+    int settings_wheel_delta{ 0 };
+
     void on_mousewheel_settings_container(HWND hwnd, int xPos, int yPos, int zDelta, UINT fwKeys)
     {
-        scroll_window(settings_scrollpos, hwnd, SB_VERT, -zDelta / WHEEL_DELTA);
-        refresh_sections(hwnd);
+        settings_wheel_delta += zDelta;
+        int notches = settings_wheel_delta / WHEEL_DELTA;
+        if(notches != 0) {
+            settings_wheel_delta %= WHEEL_DELTA;
+            scroll_window(settings_scrollpos, hwnd, SB_VERT, -notches);
+            refresh_sections(hwnd);
+        }
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -228,11 +245,40 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
+    // SETTINGS container \ WM_DESTROY / WM_NCDESTROY
+
+    void on_destroy_settings_container(HWND hwnd)
+    {
+        active_section = null;
+        sections_should_update = false;
+        if(settings_container == hwnd) {
+            settings_container = null;
+        }
+    }
+
+    void on_ncdestroy_settings_container(HWND hwnd)
+    {
+        active_section = null;
+        sections_should_update = false;
+        for(auto c : controllers) {
+            delete c;
+        }
+        controllers.clear();
+        section_setting::sections.clear();
+        if(settings_container == hwnd) {
+            settings_container = null;
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////
     // SETTINGS container \ WM_INITDIALOG
 
     BOOL on_initdialog_settings_container(HWND hwnd, HWND hwndFocus, LPARAM lParam)
     {
         // create the list of settings controllers
+        active_section = null;
+        sections_should_update = false;
+        settings_wheel_delta = 0;
         for(auto c : controllers) {
             delete c;
         }
@@ -399,6 +445,8 @@ namespace
 
             HANDLE_MSG(hWnd, WM_VSCROLL, on_vscroll_settings_container);
             HANDLE_MSG(hWnd, WM_INITDIALOG, on_initdialog_settings_container);
+            HANDLE_MSG(hWnd, WM_DESTROY, on_destroy_settings_container);
+            HANDLE_MSG(hWnd, WM_NCDESTROY, on_ncdestroy_settings_container);
             HANDLE_MSG(hWnd, WM_MOUSEWHEEL, on_mousewheel_settings_container);
             HANDLE_MSG(hWnd, WM_USER, on_user_settings_container);
         }
@@ -548,14 +596,25 @@ namespace imageview::settings_ui
 
     void save_current_settings()
     {
-        dialog_settings.save();
+        HRESULT hr = dialog_settings.save();
+        if(FAILED(hr)) {
+            LOG_ERROR(L"Failed to save settings: {}", windows_error_message(hr));
+            display_error(std::format(L"Failed to save settings\r\n{}", windows_error_message(hr)));
+        }
     }
 
     //////////////////////////////////////////////////////////////////////
 
     void load_saved_settings()
     {
-        dialog_settings.load();
+        settings_t loaded;
+        HRESULT hr = loaded.load();
+        if(FAILED(hr)) {
+            LOG_ERROR(L"Failed to load settings: {}", windows_error_message(hr));
+            display_error(std::format(L"{}\r\n{}", localize(IDS_FAILED_TO_LOAD_SETTINGS), windows_error_message(hr)));
+            return;
+        }
+        dialog_settings = loaded;
         update_all_settings_controls();
         post_new_settings();
     }
@@ -582,12 +641,14 @@ namespace imageview::settings_ui
 
     void post_new_settings()
     {
-        if(settings_should_update) {
+        if(settings_should_update && app::window != null) {
 
             // main window is responsible for freeing this copy of the settings
             settings_t *settings_copy = new settings_t();
             *settings_copy = dialog_settings;
-            PostMessage(app::window, app::WM_NEW_SETTINGS, 0, reinterpret_cast<LPARAM>(settings_copy));
+            if(!PostMessage(app::window, app::WM_NEW_SETTINGS, 0, reinterpret_cast<LPARAM>(settings_copy))) {
+                delete settings_copy;
+            }
         }
     }
 
@@ -595,7 +656,9 @@ namespace imageview::settings_ui
 
     void animate_settings_page(HWND hwnd)
     {
-        update_sections(settings_container);
+        if(settings_container != null) {
+            update_sections(settings_container);
+        }
     }
 
     //////////////////////////////////////////////////////////////////////

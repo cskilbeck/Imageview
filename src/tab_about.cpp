@@ -24,10 +24,16 @@ namespace
     //////////////////////////////////////////////////////////////////////
     // brutally suppress the text caret in the 'about' text box
 
-    LRESULT CALLBACK suppress_caret_subclass(HWND dlg, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR)
+    LRESULT CALLBACK suppress_caret_subclass(HWND dlg, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR subclass_id, DWORD_PTR)
     {
-        HideCaret(dlg);
-        return DefSubclassProc(dlg, msg, wparam, lparam);
+        if(msg == WM_NCDESTROY) {
+            RemoveWindowSubclass(dlg, suppress_caret_subclass, subclass_id);
+        }
+        LRESULT res = DefSubclassProc(dlg, msg, wparam, lparam);
+        if(msg == WM_SETFOCUS) {
+            HideCaret(dlg);
+        }
+        return res;
     }
 
     //////////////////////////////////////////////////////////////////////

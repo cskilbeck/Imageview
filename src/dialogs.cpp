@@ -59,11 +59,11 @@ namespace imageview::dialog
         CHK_HR(pfd->Show(window));
         CHK_HR(pfd->GetResult(&psiResult));
         CHK_HR(psiResult->GetDisplayName(SIGDN_FILESYSPATH, &pszFilePath));
+        DEFER(CoTaskMemFree(pszFilePath));
 
         CHK_HR(pfd->GetFileTypeIndex(&filetype_index));
 
         path = pszFilePath;
-        CoTaskMemFree(pszFilePath);
 
         return S_OK;
     }
@@ -132,7 +132,21 @@ namespace imageview::dialog
         }
 
         if(ext.empty()) {
-            ext = L".png";
+            if(default_index >= 1 && default_index <= num_filter_specs) {
+                std::wstring_view spec(filter_specs[default_index - 1].pszSpec);
+                size_t semi = spec.find(L';');
+                std::wstring_view first = spec.substr(0, semi);
+                if(first.starts_with(L'*')) {
+                    first.remove_prefix(1);
+                }
+                if(!first.empty() && first.front() == L'.') {
+                    ext.assign(first);
+                }
+            }
+            if(ext.empty()) {
+                ext = L".png";
+                default_index = image::save_filetypes.default_index;
+            }
         }
         std::wstring default_ext = (ext.front() == L'.') ? ext.substr(1) : ext;
 
@@ -164,11 +178,11 @@ namespace imageview::dialog
         CHK_HR(pfd->GetResult(&psiResult));
 
         CHK_HR(psiResult->GetDisplayName(SIGDN_FILESYSPATH, &pszFilePath));
+        DEFER(CoTaskMemFree(pszFilePath));
 
         CHK_HR(pfd->GetFileTypeIndex(&filetype_index));
 
         path = pszFilePath;
-        CoTaskMemFree(pszFilePath);
 
         return S_OK;
     }

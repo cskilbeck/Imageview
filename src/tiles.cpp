@@ -104,6 +104,7 @@ namespace imageview::tiles
 
         std::deque<key_t> queue;
         std::unordered_set<key_t> in_flight;
+        std::unordered_set<key_t> failed;
 
         struct ready_t
         {
@@ -142,12 +143,18 @@ namespace imageview::tiles
         //////////////////////////////////////////////////////////////////////
         // make a tile's pixels (worker thread)
         // texel (c, r) of level L tile (tx, ty) is the average of the 2^L * 2^L block of image
+        // maximum mip level (2^8 = 256x downscale; keeps xs <= 1 MiB and avoids shift/overflow)
+        static int constexpr max_tile_level = 8;
+
         // pixels at ((tx * tile_size - gutter + c) * 2^L, ...), clamped to the image edges
 
         bool build_tile(image_t const &im, key_t k, uint64 gen, std::vector<byte> &out)
         {
             uint const S = tile_texture_size;
             int const level = key_level(k);
+            if(level < 0 || level > max_tile_level || im.pixels == null || im.width == 0 || im.height == 0) {
+                return false;
+            }
             uint const scale = 1u << level;
 
             if(FAILED(resize_buffer(out, static_cast<uint64>(S) * S * 4))) {
@@ -170,13 +177,13 @@ namespace imageview::tiles
                 }
             }
 
-            std::vector<uint32> acc;
+            std::vector<uint64> acc;
             if(scale > 1) {
                 acc.resize(static_cast<size_t>(S) * 4);
             }
 
-            uint const shift = level * 2;
-            uint32 const round = (1u << shift) >> 1;
+            uint const shift = static_cast<uint>(level) * 2;
+            uint64 const round = (1llu << shift) >> 1;
 
             for(uint r = 0; r < S; ++r) {
 
@@ -207,13 +214,13 @@ namespace imageview::tiles
                     continue;
                 }
 
-                std::fill(acc.begin(), acc.end(), 0u);
+                std::fill(acc.begin(), acc.end(), 0llu);
 
                 for(uint j = 0; j < scale; ++j) {
                     int64 sy = std::clamp<int64>(ly * scale + j, 0, max_y);
                     byte const *row = im.pixels + static_cast<size_t>(sy) * im.row_pitch;
                     size_t const *x = xs.data();
-                    uint32 *a = acc.data();
+                    uint64 *a = acc.data();
                     if(!im.has_alpha) {
                         for(uint c = 0; c < S; ++c) {
                             for(uint i = 0; i < scale; ++i) {
@@ -226,14 +233,14 @@ namespace imageview::tiles
                             a += 4;
                         }
                     } else {
-                        // premultiplied sums: colour * alpha (up to 255 * 255 * 64 for level 3, fits)
+                        // premultiplied sums: colour * alpha (64-bit accumulator cannot overflow)
                         for(uint c = 0; c < S; ++c) {
                             for(uint i = 0; i < scale; ++i) {
                                 byte const *px = row + *x++;
-                                uint32 const al = px[3];
-                                a[0] += px[0] * al;
-                                a[1] += px[1] * al;
-                                a[2] += px[2] * al;
+                                uint64 const al = px[3];
+                                a[0] += static_cast<uint64>(px[0]) * al;
+                                a[1] += static_cast<uint64>(px[1]) * al;
+                                a[2] += static_cast<uint64>(px[2]) * al;
                                 a[3] += al;
                             }
                             a += 4;
@@ -245,7 +252,7 @@ namespace imageview::tiles
                         d[i] = static_cast<byte>((acc[i] + round) >> shift);
                     }
                 } else {
-                    uint32 const div = 255u << shift;
+                    uint64 const div = 255llu << shift;
                     for(size_t i = 0; i < acc.size(); i += 4) {
                         d[i + 0] = static_cast<byte>((acc[i + 0] + div / 2) / div);
                         d[i + 1] = static_cast<byte>((acc[i + 1] + div / 2) / div);
@@ -287,9 +294,13 @@ namespace imageview::tiles
 
                 in_flight.erase(k);
 
-                if(ok && gen == generation) {
-                    ready.push_back({ k, std::move(pixels) });
-                    PostMessageW(window, message, 0, 0);
+                if(gen == generation) {
+                    if(ok) {
+                        ready.push_back({ k, std::move(pixels) });
+                        PostMessageW(window, message, 0, 0);
+                    } else {
+                        failed.insert(k);
+                    }
                 }
 
                 idle_cv.notify_all();
@@ -465,16 +476,17 @@ namespace imageview::tiles
 
             rect_f const &r = view.image_rect;
 
-            if(r.w <= 0 || r.h <= 0) {
+            if(r.w <= 0 || r.h <= 0 || W <= 0 || H <= 0 || overview_width == 0 || overview_height == 0) {
                 return S_OK;
             }
 
             double const s = r.w / display_w;    // screen pixels per image pixel
-            double const overview_scale = overview_width / W;
+            double const overview_scale = std::min(overview_width / W, overview_height / H);
 
             int level = -1;
             if(s > overview_scale * 1.02) {
                 int l = s >= 1 ? 0 : static_cast<int>(floor(log2(1.0 / s)));
+                l = std::clamp(l, 0, max_tile_level);
                 if(ldexp(1.0, -l) > overview_scale * 1.05) {
                     level = l;
                 }
@@ -589,7 +601,7 @@ namespace imageview::tiles
                 std::lock_guard lock(mutex);
                 queue.clear();
                 for(key_t k : wanted) {
-                    if(resident.contains(k) || in_flight.contains(k)) {
+                    if(resident.contains(k) || in_flight.contains(k) || failed.contains(k)) {
                         continue;
                     }
                     bool is_ready = false;
@@ -619,7 +631,11 @@ namespace imageview::tiles
                 }
             }
 
-            while(resident.size() * tile_bytes > budget) {
+            while(!spare.empty() && (resident.size() + spare.size()) * tile_bytes > budget) {
+                spare.pop_back();
+            }
+
+            while((resident.size() + spare.size()) * tile_bytes > budget) {
                 auto victim = resident.end();
                 for(auto it = resident.begin(); it != resident.end(); ++it) {
                     if(wanted_set.contains(it->first)) {
@@ -632,13 +648,15 @@ namespace imageview::tiles
                 if(victim == resident.end()) {
                     break;
                 }
-                drop_tile(std::move(victim->second));
+                if((resident.size() + spare.size()) * tile_bytes <= budget) {
+                    drop_tile(std::move(victim->second));
+                }
                 resident.erase(victim);
                 st.evictions += 1;
             }
 
             st.resident = static_cast<int>(resident.size());
-            st.vram_bytes = resident.size() * tile_bytes;
+            st.vram_bytes = (resident.size() + spare.size()) * tile_bytes;
             st.vram_budget = budget;
 
             // 5. draw list: tiles from nearby levels which are still around (so zooming doesn't
@@ -748,17 +766,16 @@ namespace imageview::tiles
             std::unique_lock lock(p->mutex);
             p->generation += 1;
             p->current_generation = p->generation;
-            p->discarded += p->ready.size();
+            p->discarded = 0;
             p->queue.clear();
             p->ready.clear();
+            p->failed.clear();
             p->img = {};
             p->active = false;
             p->idle_cv.wait(lock, [&]() { return p->in_flight.empty(); });
         }
-        for(auto &[k, t] : p->resident) {
-            p->drop_tile(std::move(t));
-        }
         p->resident.clear();
+        p->spare.clear();
         p->st = {};
     }
 
@@ -789,6 +806,8 @@ namespace imageview::tiles
         }
         p->resident.clear();
         p->spare.clear();
+        std::lock_guard lock(p->mutex);
+        p->failed.clear();
     }
 
     //////////////////////////////////////////////////////////////////////

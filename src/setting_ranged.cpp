@@ -24,16 +24,23 @@ namespace
             case EN_CHANGE: {
                 std::wstring txt;
                 if(SUCCEEDED(get_window_text(edit, txt)) && !txt.empty()) {
-                    wchar *ep = null;
-                    unsigned long parsed = std::wcstoul(txt.c_str(), &ep, 10);
-                    if(ep != txt.c_str() && *ep == 0) {
-                        uint clamped = std::clamp(static_cast<uint>(parsed), ranged.min_value, ranged.max_value);
-                        if(static_cast<uint>(SendMessage(slider, TBM_GETPOS, 0, 0)) != clamped) {
-                            SendMessage(slider, TBM_SETPOS, true, clamped);
-                        }
-                        if(ranged.value != clamped) {
-                            ranged.value = clamped;
-                            post_new_settings();
+                    wchar const *s = txt.c_str();
+                    while(*s == L' ' || *s == L'\t' || *s == L'\r' || *s == L'\n') {
+                        ++s;
+                    }
+                    if(*s != 0 && *s != L'-') {
+                        errno = 0;
+                        wchar *ep = null;
+                        unsigned long parsed = std::wcstoul(s, &ep, 10);
+                        if(errno != ERANGE && ep != s && *ep == 0 && parsed <= UINT_MAX) {
+                            uint clamped = std::clamp(static_cast<uint>(parsed), ranged.min_value, ranged.max_value);
+                            if(static_cast<uint>(SendMessage(slider, TBM_GETPOS, 0, 0)) != clamped) {
+                                SendMessage(slider, TBM_SETPOS, true, clamped);
+                            }
+                            if(ranged.value != clamped) {
+                                ranged.value = clamped;
+                                post_new_settings();
+                            }
                         }
                     }
                 }

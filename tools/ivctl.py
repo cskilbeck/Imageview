@@ -26,6 +26,7 @@ Global options (before the command):
 Exit code is 0 if the response had "ok": true, else 1.
 """
 
+import contextlib
 import json
 import os
 import shlex
@@ -62,8 +63,21 @@ class Connection:
                     raise ConnectionError(f"can't connect to {path}: {last_error}") from None
                 time.sleep(0.05)
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
     def request(self, *args):
-        line = "\t".join(str(a) for a in args) + "\n"
+        parts = []
+        for a in args:
+            s = str(a)
+            if any(ch in s for ch in ("\t", "\r", "\n")):
+                raise ValueError(f"argument contains control delimiter (tab/CR/LF): {s!r}")
+            parts.append(s)
+        line = "\t".join(parts) + "\n"
         self.f.write(line.encode("utf-8"))
         data = b""
         while not data.endswith(b"\n"):
@@ -130,6 +144,9 @@ def cmd_launch(name, argv):
             release = False
         elif a == "--exe":
             i += 1
+            if i >= len(argv):
+                print(json.dumps({"ok": False, "error": "--exe requires a path argument"}))
+                return 2
             exe_override = os.path.abspath(argv[i])
         elif a == "--fresh":
             fresh = True
@@ -215,24 +232,36 @@ def print_response(r, raw):
     print(json.dumps(r) if raw else json.dumps(r, indent=2, ensure_ascii=False))
 
 
+def split_batch_line(line):
+    tokens = shlex.split(line, posix=False)
+    unquoted = []
+    for tok in tokens:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            unquoted.append(tok[1:-1])
+        else:
+            unquoted.append(tok)
+    return unquoted
+
+
 def cmd_batch(name, path, raw, timeout):
-    src = sys.stdin if path in (None, "-") else open(path, encoding="utf-8")
-    c = Connection(name, timeout)
+    src_ctx = contextlib.nullcontext(sys.stdin) if path in (None, "-") else open(path, encoding="utf-8")
     rc = 0
     try:
-        for line in src:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            args = shlex.split(line, posix=True)
-            r = c.request(*args)
-            print(f"> {line}")
-            print_response(r, raw)
-            if not r.get("ok"):
-                rc = 1
-                break
-    finally:
-        c.close()
+        with src_ctx as src, Connection(name, timeout) as c:
+            for line in src:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                args = split_batch_line(line)
+                r = c.request(*args)
+                print(f"> {line}")
+                print_response(r, raw)
+                if not r.get("ok"):
+                    rc = 1
+                    break
+    except (ConnectionError, ValueError, OSError) as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+        return 1
     return rc
 
 
@@ -243,11 +272,21 @@ def main(argv):
     while argv and argv[0].startswith("--"):
         opt = argv.pop(0)
         if opt == "--name":
+            if not argv:
+                print("--name requires a value", file=sys.stderr)
+                return 2
             name = argv.pop(0)
         elif opt == "--raw":
             raw = True
         elif opt == "--timeout":
-            timeout = float(argv.pop(0))
+            if not argv:
+                print("--timeout requires a value", file=sys.stderr)
+                return 2
+            try:
+                timeout = float(argv.pop(0))
+            except ValueError:
+                print("--timeout must be a number", file=sys.stderr)
+                return 2
         else:
             print(f"unknown option {opt}", file=sys.stderr)
             return 2
@@ -264,14 +303,11 @@ def main(argv):
         return cmd_batch(name, rest[0] if rest else None, raw, timeout)
 
     try:
-        c = Connection(name, timeout)
-    except ConnectionError as e:
+        with Connection(name, timeout) as c:
+            r = c.request(cmd, *rest)
+    except (ConnectionError, ValueError, OSError) as e:
         print(json.dumps({"ok": False, "error": str(e)}))
         return 1
-    try:
-        r = c.request(cmd, *rest)
-    finally:
-        c.close()
     print_response(r, raw)
     return 0 if r.get("ok") else 1
 

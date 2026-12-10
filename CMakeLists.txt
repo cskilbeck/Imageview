@@ -13,8 +13,7 @@ file(GLOB WINSDK_BIN_DIRS "$ENV{ProgramFiles\(x86\)}/Windows Kits/10/bin/*/x64")
 list(REVERSE WINSDK_BIN_DIRS)
 find_program(FXC_EXECUTABLE fxc HINTS ${WINSDK_BIN_DIRS} REQUIRED)
 
-set(SHADER_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/shader_inc")
-file(MAKE_DIRECTORY "${SHADER_GENERATED_DIR}")
+set(SHADER_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/shader_inc")
 
 set(SHADER_COMMON_DEPS
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hlsl.h"
@@ -28,6 +27,7 @@ function(compile_hlsl_shader SHADER_NAME SHADER_TYPE)
 
     add_custom_command(
         OUTPUT "${HEADER_FILE}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${SHADER_GENERATED_DIR}"
         COMMAND "${FXC_EXECUTABLE}"
             /nologo
             /E main
@@ -55,7 +55,6 @@ compile_hlsl_shader(ps_texture ps_5_0)
 set(IMAGEVIEW_SOURCES
     src/app.cpp
     src/automation.cpp
-    src/d3d.cpp
     src/dialogs.cpp
     src/drag_drop.cpp
     src/file.cpp
@@ -83,7 +82,7 @@ set(IMAGEVIEW_SOURCES
     src/thread_pool.cpp
     src/tiles.cpp
     src/util.cpp
-    src/wm_names.cpp
+    $<$<CONFIG:Debug>:src/wm_names.cpp>
 )
 
 set(IMAGEVIEW_HEADERS
@@ -92,7 +91,6 @@ set(IMAGEVIEW_HEADERS
     src/ansi.h
     src/app.h
     src/automation.h
-    src/d3d.h
     src/defer.h
     src/dialogs.h
     src/drag_drop.h
@@ -121,7 +119,6 @@ set(IMAGEVIEW_HEADERS
     src/tab_explorer.h
     src/tab_hotkeys.h
     src/tab_page.h
-    src/tab_relaunch.h
     src/tab_settings.h
     src/thread_pool.h
     src/timer.h
@@ -144,9 +141,10 @@ set_target_properties(imageview PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 
-# the build dir first: the generated shader_inc/*.h must win over any stale shader_inc/ left in
-# the source tree by the old Visual Studio build (it is .gitignored, so easy to miss)
+# the per-config build dir first: generated shader_inc/*.h must win over any stale shader_inc/
+# left in the source tree by the old Visual Studio build (it is .gitignored, so easy to miss)
 target_include_directories(imageview PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>"
     "${CMAKE_CURRENT_BINARY_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -181,7 +179,6 @@ if(MSVC)
         /W4
         /WX
         /EHs-c-
-        /GS-
         /arch:AVX
         /fp:precise
         /Gy
@@ -201,6 +198,7 @@ if(MSVC)
     target_link_options(imageview PRIVATE
         /SUBSYSTEM:WINDOWS
         /DEBUG
+        $<$<NOT:$<BOOL:${IMAGEVIEW_AUTOMATION}>>:/PDBALTPATH:%_PDB%>
         $<$<CONFIG:Debug>:/INCREMENTAL>
         $<$<NOT:$<CONFIG:Debug>>:/INCREMENTAL:NO /OPT:REF /OPT:ICF /LTCG>
     )

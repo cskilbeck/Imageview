@@ -128,7 +128,8 @@ def main():
     with open(os.path.join(edge, "truncated.png"), "wb") as f:
         f.write(data[: len(data) // 2])
     os.remove(good)
-    open(os.path.join(edge, "zero_bytes.png"), "wb").close()
+    with open(os.path.join(edge, "zero_bytes.png"), "wb"):
+        pass
     with open(os.path.join(edge, "not_an_image.png"), "w") as f:
         f.write("this is not a png\n")
     write_solid_png(os.path.join(edge, "name with spaces & ünïcödé.png"), 50, 50, (255, 128, 0, 255))
@@ -157,7 +158,8 @@ def main():
         for i in range(big_count):
             p = os.path.join(big, f"f{i:05d}.png")
             if not os.path.exists(p):
-                open(p, "wb").close()
+                with open(p, "wb"):
+                    pass
     write_solid_png(os.path.join(big, "f00000.png"), 64, 64, (0, 200, 200, 255))
 
     # exif orientation: the stored pixels are pre-transformed so that a viewer which

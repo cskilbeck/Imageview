@@ -9,9 +9,12 @@ namespace
     std::string convert_wide_text_to_utf8_string(wchar const *text, size_t len)
     {
         std::string result;
-        uint size = WideCharToMultiByte(CP_UTF8, 0, text, static_cast<int>(len), null, 0, null, null);
-        if(size != 0) {
-            result.resize(size);
+        if(text == null || len == 0 || len > static_cast<size_t>(INT_MAX)) {
+            return result;
+        }
+        int size = WideCharToMultiByte(CP_UTF8, 0, text, static_cast<int>(len), null, 0, null, null);
+        if(size > 0) {
+            result.resize(static_cast<size_t>(size));
             WideCharToMultiByte(CP_UTF8, 0, text, static_cast<int>(len), result.data(), size, null, null);
         }
         return result;
@@ -22,9 +25,12 @@ namespace
     std::wstring convert_utf8_text_to_wide_string(char const *text, size_t len)
     {
         std::wstring result;
-        uint size = MultiByteToWideChar(CP_UTF8, 0, text, static_cast<int>(len), null, 0);
-        if(size != 0) {
-            result.resize(size);
+        if(text == null || len == 0 || len > static_cast<size_t>(INT_MAX)) {
+            return result;
+        }
+        int size = MultiByteToWideChar(CP_UTF8, 0, text, static_cast<int>(len), null, 0);
+        if(size > 0) {
+            result.resize(static_cast<size_t>(size));
             MultiByteToWideChar(CP_UTF8, 0, text, static_cast<int>(len), result.data(), size);
         }
         return result;
@@ -35,9 +41,12 @@ namespace
     std::string convert_wide_text_to_ascii_string(wchar const *text, size_t len)
     {
         std::string result;
-        uint size = WideCharToMultiByte(CP_ACP, 0, text, static_cast<int>(len), null, 0, null, null);
-        if(size != 0) {
-            result.resize(size);
+        if(text == null || len == 0 || len > static_cast<size_t>(INT_MAX)) {
+            return result;
+        }
+        int size = WideCharToMultiByte(CP_ACP, 0, text, static_cast<int>(len), null, 0, null, null);
+        if(size > 0) {
+            result.resize(static_cast<size_t>(size));
             WideCharToMultiByte(CP_ACP, 0, text, static_cast<int>(len), result.data(), size, null, null);
         }
         return result;
@@ -75,9 +84,9 @@ namespace imageview
 
     //////////////////////////////////////////////////////////////////////
 
-    std::wstring unicode(std::string s)
+    std::wstring unicode(std::string_view s)
     {
-        return convert_utf8_text_to_wide_string(s.c_str(), s.size());
+        return convert_utf8_text_to_wide_string(s.data(), s.size());
     }
 
     std::wstring unicode(char const *s, size_t len)
@@ -85,16 +94,11 @@ namespace imageview
         return convert_utf8_text_to_wide_string(s, len);
     }
 
-    std::wstring unicode(char const *s)
-    {
-        return convert_utf8_text_to_wide_string(s, strlen(s));
-    }
-
     //////////////////////////////////////////////////////////////////////
 
-    std::string utf8(std::wstring s)
+    std::string utf8(std::wstring_view s)
     {
-        return convert_wide_text_to_utf8_string(s.c_str(), s.size());
+        return convert_wide_text_to_utf8_string(s.data(), s.size());
     }
 
     std::string utf8(wchar const *s, size_t len)
@@ -102,26 +106,16 @@ namespace imageview
         return convert_wide_text_to_utf8_string(s, len);
     }
 
-    std::string utf8(wchar const *s)
-    {
-        return convert_wide_text_to_utf8_string(s, wcslen(s));
-    }
-
     //////////////////////////////////////////////////////////////////////
 
-    std::string ascii(std::wstring s)
+    std::string ascii(std::wstring_view s)
     {
-        return convert_wide_text_to_ascii_string(s.c_str(), s.size());
+        return convert_wide_text_to_ascii_string(s.data(), s.size());
     }
 
     std::string ascii(wchar const *s, size_t len)
     {
         return convert_wide_text_to_ascii_string(s, len);
-    }
-
-    std::string ascii(wchar const *s)
-    {
-        return convert_wide_text_to_ascii_string(s, wcslen(s));
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -151,13 +145,15 @@ namespace imageview
     void fatal_error(std::wstring const &message)
     {
         message_box(null, message, MB_ICONEXCLAMATION);
-        ExitProcess(0);
+        ExitProcess(1);
     }
 
     //////////////////////////////////////////////////////////////////////
 
     uint32 color_lerp(uint32 ca, uint32 cb, int x)
     {
+        x = std::clamp(x, 0, 255);
+
         uint a1 = (ca >> 24) & 0xff;
         uint b1 = (ca >> 16) & 0xff;
         uint g1 = (ca >> 8) & 0xff;
@@ -168,12 +164,13 @@ namespace imageview
         uint g2 = (cb >> 8) & 0xff;
         uint r2 = (cb >> 0) & 0xff;
 
-        int y = 255 - x;
+        uint ux = static_cast<uint>(x);
+        uint uy = 255u - ux;
 
-        uint a3 = ((a1 * y) >> 8) + ((a2 * x) >> 8);
-        uint b3 = ((b1 * y) >> 8) + ((b2 * x) >> 8);
-        uint g3 = ((g1 * y) >> 8) + ((g2 * x) >> 8);
-        uint r3 = ((r1 * y) >> 8) + ((r2 * x) >> 8);
+        uint a3 = (a1 * uy + a2 * ux + 127u) / 255u;
+        uint b3 = (b1 * uy + b2 * ux + 127u) / 255u;
+        uint g3 = (g1 * uy + g2 * ux + 127u) / 255u;
+        uint r3 = (r1 * uy + r2 * ux + 127u) / 255u;
 
         return (a3 << 24) | (b3 << 16) | (g3 << 8) | r3;
     }
@@ -182,10 +179,13 @@ namespace imageview
 
     uint32 color_to_uint32(vec4 color)
     {
-        uint r = static_cast<uint>(XMVectorGetX(color) * 255.0f);
-        uint g = static_cast<uint>(XMVectorGetY(color) * 255.0f);
-        uint b = static_cast<uint>(XMVectorGetZ(color) * 255.0f);
-        uint a = static_cast<uint>(XMVectorGetW(color) * 255.0f);
+        auto to_byte = [](float v) -> uint {
+            return static_cast<uint>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+        };
+        uint r = to_byte(XMVectorGetX(color));
+        uint g = to_byte(XMVectorGetY(color));
+        uint b = to_byte(XMVectorGetZ(color));
+        uint a = to_byte(XMVectorGetW(color));
         return (a << 24) | (b << 16) | (g << 8) | r;
     }
 
@@ -236,13 +236,12 @@ namespace imageview
     {
         if(c >= '0' && c <= '9') {
             x = c - '0';
+        } else if(c >= 'a' && c <= 'f') {
+            x = (c - 'a') + 10;
+        } else if(c >= 'A' && c <= 'F') {
+            x = (c - 'A') + 10;
         } else {
-            c = tolower(c);
-            if(c >= 'a' && c <= 'f') {
-                x = (c - 'a') + 10;
-            } else {
-                return E_INVALIDARG;
-            }
+            return E_INVALIDARG;
         }
         return S_OK;
     }
@@ -324,8 +323,10 @@ namespace imageview
         if(err == 0) {
             err = GetLastError();
         }
-        wchar const *msg = _com_error(HRESULT_FROM_WIN32(err)).ErrorMessage();
-        return std::wstring(msg);
+        HRESULT hr = (err & 0xFFFF0000u) == 0 ? HRESULT_FROM_WIN32(err) : static_cast<HRESULT>(err);
+        _com_error ce(hr);
+        wchar const *msg = ce.ErrorMessage();
+        return msg != null ? std::wstring(msg) : std::format(L"0x{:08X}", static_cast<uint32>(hr));
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -363,51 +364,41 @@ namespace imageview
 
     float get_window_dpi(HWND w)
     {
-        int dpi = 0;
-
-        HMODULE h = LoadLibraryW(L"user32.dll");
-        if(h != null) {
-
-            typedef UINT (*GetDpiForWindowFN)(HWND w);
-            GetDpiForWindowFN get_dpi_fn = reinterpret_cast<GetDpiForWindowFN>(GetProcAddress(h, "GetDpiForWindow"));
-            if(get_dpi_fn != null) {
-                dpi = get_dpi_fn(w);
-            }
-            FreeLibrary(h);
-        }
+        UINT dpi = (w != null) ? GetDpiForWindow(w) : 0;
 
         if(dpi == 0) {
             HDC dc = GetDC(null);
-            dpi = GetDeviceCaps(dc, LOGPIXELSX);
-            ReleaseDC(null, dc);
+            if(dc != null) {
+                dpi = static_cast<UINT>(GetDeviceCaps(dc, LOGPIXELSX));
+                ReleaseDC(null, dc);
+            }
         }
-        return static_cast<float>(dpi);
+        return dpi != 0 ? static_cast<float>(dpi) : 96.0f;
     }
 
     //////////////////////////////////////////////////////////////////////
 
     HRESULT get_app_filename(std::wstring &filename)
     {
-        std::wstring path;
+        std::wstring path(MAX_PATH, L'\0');
+        constexpr size_t max_path_len = 32768;
 
-        path.resize(MAX_PATH);
-
-        uint32 got = GetModuleFileNameW(NULL, path.data(), static_cast<uint32>(path.size()));
-
-        while(GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-
-            path.resize(path.size() * 2);
-
-            got = GetModuleFileNameW(NULL, path.data(), static_cast<uint32>(path.size()));
+        while(true) {
+            SetLastError(0);
+            DWORD got = GetModuleFileNameW(NULL, path.data(), static_cast<DWORD>(path.size()));
+            DWORD err = GetLastError();
+            if(got == 0) {
+                return HRESULT_FROM_WIN32(err != 0 ? err : ERROR_GEN_FAILURE);
+            }
+            if(got < path.size() && err != ERROR_INSUFFICIENT_BUFFER) {
+                filename.assign(path.data(), got);
+                return S_OK;
+            }
+            if(path.size() >= max_path_len) {
+                return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+            }
+            path.resize(std::min(path.size() * 2, max_path_len));
         }
-
-        if(got == 0) {
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-
-        filename = path.substr(0, got);
-
-        return S_OK;
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -462,16 +453,20 @@ namespace imageview
         memcpy(buffer, string.c_str(), bytes);
         GlobalUnlock(handle);
 
-        // someone else may have it open briefly
+        // someone else may have it open briefly; pump sent messages so WM_RENDERFORMAT doesn't deadlock
         bool opened = false;
+        DWORD last_err = 0;
         for(int retry = 0; retry < 50 && !opened; ++retry) {
             opened = OpenClipboard(null) != FALSE;
             if(!opened) {
-                Sleep(retry < 10 ? 5 : 20);
+                last_err = GetLastError();
+                MsgWaitForMultipleObjects(0, null, FALSE, retry < 10 ? 5 : 20, QS_SENDMESSAGE);
+                MSG msg;
+                PeekMessageW(&msg, null, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
             }
         }
         if(!opened) {
-            return log_win32_error(L"OpenClipboard", GetLastError());
+            return log_win32_error(L"OpenClipboard", last_err);
         }
         DEFER(CloseClipboard());
 
@@ -517,18 +512,21 @@ namespace imageview
     {
         LOG_CONTEXT("memory");
 
-        // small things aren't worth checking
-        if(bytes < (16llu << 20)) {
-            return S_OK;
-        }
-        if(bytes > static_cast<uint64>(PTRDIFF_MAX)) {
+        uint64 const headroom = 64llu << 20;
+        if(bytes > static_cast<uint64>(PTRDIFF_MAX) - headroom) {
             return E_OUTOFMEMORY;
+        }
+
+        // small allocations skip the VirtualAlloc probe when commit headroom is plentiful
+        if(bytes < (16llu << 20)) {
+            MEMORYSTATUSEX ms{ sizeof(ms) };
+            if(GlobalMemoryStatusEx(&ms) && ms.ullAvailPageFile >= bytes + headroom) {
+                return S_OK;
+            }
         }
 
         // see if it can be committed right now (respects job limits, pagefile size etc), with
         // some room to spare for everything else - commit without touching is cheap
-        uint64 const headroom = 64llu << 20;
-
         void *probe = VirtualAlloc(null, static_cast<size_t>(bytes + headroom), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if(probe == null) {
             LOG_WARN(L"Can't allocate {} MB: {}", bytes >> 20, windows_error_message(GetLastError()));
@@ -542,9 +540,11 @@ namespace imageview
 
     HRESULT resize_buffer(std::vector<byte> &buffer, uint64 size)
     {
-        // growing might need old + new for a moment, but the new size is what matters
+        // growing needs old + new momentarily if already populated; reserve exact size to avoid 1.5x over-allocation
         if(size > buffer.capacity()) {
-            CHK_HR(check_can_allocate(size));
+            uint64 needed = size + (buffer.empty() ? 0 : static_cast<uint64>(buffer.capacity()));
+            CHK_HR(check_can_allocate(needed));
+            buffer.reserve(static_cast<size_t>(size));
         }
         buffer.resize(static_cast<size_t>(size));
         return S_OK;

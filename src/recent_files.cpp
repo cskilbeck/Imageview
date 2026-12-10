@@ -84,9 +84,13 @@ namespace imageview::recent_files
 
         std::thread([]() {
 
-            (void)CoInitialize(null);
-            DEFER(CoUninitialize());
             DEFER(SetEvent(recent_files_event));
+            HRESULT com_hr = CoInitialize(null);
+            DEFER({
+                if(SUCCEEDED(com_hr)) {
+                    CoUninitialize();
+                }
+            });
 
             PWSTR recent_file_path = null;
 
@@ -210,7 +214,11 @@ namespace imageview::recent_files
         // called at exit: don't wait for the whole scan, just for the thread to notice
         // (at most one shortcut resolution)
         cancel_scan = true;
-        WaitForSingleObject(recent_files_event, INFINITE);
+        if(recent_files_event != null) {
+            WaitForSingleObject(recent_files_event, INFINITE);
+            CloseHandle(recent_files_event);
+            recent_files_event = null;
+        }
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -236,7 +244,7 @@ namespace imageview::recent_files
 
     HRESULT get_files(std::vector<std::wstring> &filenames)
     {
-        if(WaitForSingleObject(recent_files_event, 1) != WAIT_OBJECT_0) {
+        if(recent_files_event == null || WaitForSingleObject(recent_files_event, 1) != WAIT_OBJECT_0) {
             return E_NOT_SET;
         }
 

@@ -21,6 +21,10 @@
 #define LOG_LEVEL_MAX LOG_LEVEL_ALL
 #endif
 
+#define LOG_NOP \
+    do {        \
+    } while(false)
+
 #if !defined(DISABLE_LOGGING)
 
 //////////////////////////////////////////////////////////////////////
@@ -44,9 +48,9 @@ namespace imageview::logger
         max = 5
     };
 
-    extern level log_level;
+    extern std::atomic<level> log_level;
 
-    extern bool log_to_stdout;
+    extern std::atomic<bool> log_to_stdout;
 
     extern std::mutex log_console_mutex;
 
@@ -56,10 +60,11 @@ namespace imageview::logger
 
     // optional observer for every emitted (plain text) log line, used by the
     // test automation server to capture recent log output. Called from any thread.
-    extern void (*log_hook)(wchar_t const *line);
+    using log_hook_fn = void (*)(wchar_t const *line);
+    extern std::atomic<log_hook_fn> log_hook;
 
-    void forward_to_log_hook(char const *line);
-    void forward_to_log_hook(wchar_t const *line);
+    void forward_to_log_hook(log_hook_fn hook, char const *line);
+    void forward_to_log_hook(log_hook_fn hook, wchar_t const *line);
 
     struct log_context
     {
@@ -90,17 +95,31 @@ namespace imageview::logger
         {
             std::lock_guard<std::mutex> lock(log_console_mutex);
             ensure_console_exists();
-            printf("%s", s);
+            HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+            if(hOut != null && hOut != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                DWORD len = static_cast<DWORD>(strlen(s));
+                DWORD mode = 0;
+                if(GetConsoleMode(hOut, &mode)) {
+                    WriteConsoleA(hOut, s, len, &written, nullptr);
+                } else {
+                    WriteFile(hOut, s, len, &written, nullptr);
+                }
+            }
         }
 
         static void format_time_ansi(char *time_buffer, size_t const buffer_size, struct tm const &timeinfo)
         {
-            (void)strftime(time_buffer, buffer_size, "" ansi_blue "%d-%m-%Y,%H:%M:%S", &timeinfo);
+            if(strftime(time_buffer, buffer_size, "" ansi_blue "%d-%m-%Y,%H:%M:%S", &timeinfo) == 0 && buffer_size > 0) {
+                time_buffer[0] = '\0';
+            }
         }
 
         static void format_time(char *time_buffer, size_t const buffer_size, struct tm const &timeinfo)
         {
-            (void)strftime(time_buffer, buffer_size, "%d-%m-%Y,%H:%M:%S", &timeinfo);
+            if(strftime(time_buffer, buffer_size, "%d-%m-%Y,%H:%M:%S", &timeinfo) == 0 && buffer_size > 0) {
+                time_buffer[0] = '\0';
+            }
         }
 
         template <typename... types>
@@ -160,17 +179,36 @@ namespace imageview::logger
         {
             std::lock_guard lock(log_console_mutex);
             ensure_console_exists();
-            (void)wprintf_s(L"%s", s);
+            HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+            if(hOut != null && hOut != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                DWORD len = static_cast<DWORD>(wcslen(s));
+                DWORD mode = 0;
+                if(GetConsoleMode(hOut, &mode)) {
+                    WriteConsoleW(hOut, s, len, &written, nullptr);
+                } else {
+                    int utf8_len = WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
+                    if(utf8_len > 0) {
+                        std::string utf8_buf(static_cast<size_t>(utf8_len), '\0');
+                        WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(len), utf8_buf.data(), utf8_len, nullptr, nullptr);
+                        WriteFile(hOut, utf8_buf.data(), static_cast<DWORD>(utf8_len), &written, nullptr);
+                    }
+                }
+            }
         }
 
         static void format_time_ansi(wchar_t *time_buffer, size_t const buffer_size, struct tm const &timeinfo)
         {
-            (void)wcsftime(time_buffer, buffer_size, "" ansi_blueW L"%d-%m-%Y,%H:%M:%S", &timeinfo);
+            if(wcsftime(time_buffer, buffer_size, "" ansi_blueW L"%d-%m-%Y,%H:%M:%S", &timeinfo) == 0 && buffer_size > 0) {
+                time_buffer[0] = L'\0';
+            }
         }
 
         static void format_time(wchar_t *time_buffer, size_t const buffer_size, struct tm const &timeinfo)
         {
-            (void)wcsftime(time_buffer, buffer_size, L"%d-%m-%Y,%H:%M:%S", &timeinfo);
+            if(wcsftime(time_buffer, buffer_size, L"%d-%m-%Y,%H:%M:%S", &timeinfo) == 0 && buffer_size > 0) {
+                time_buffer[0] = L'\0';
+            }
         }
 
         template <typename... types>
@@ -230,29 +268,36 @@ namespace imageview::logger
     {
         using L = log_util<T>;
 
-        if(level > log_level) {
+        if(level > log_level.load(std::memory_order_relaxed)) {
             return;
         }
 
         level = std::clamp(level, level::min, level::max);
 
-        T time_buffer[80];
+        T time_buffer[80]{};
         time_t t;
         time(&t);
-        struct tm timeinfo;
-        gmtime_s(&timeinfo, &t);
+        struct tm timeinfo{};
+        bool have_time = gmtime_s(&timeinfo, &t) == 0;
 
-        if(log_hook != nullptr) {
-            T plain_time_buffer[80];
-            L::format_time(plain_time_buffer, _countof(plain_time_buffer), timeinfo);
-            forward_to_log_hook(L::format_line(plain_time_buffer, level, context, msg, args...).c_str());
+        log_hook_fn hook = log_hook.load(std::memory_order_acquire);
+        if(hook != nullptr) {
+            T plain_time_buffer[80]{};
+            if(have_time) {
+                L::format_time(plain_time_buffer, _countof(plain_time_buffer), timeinfo);
+            }
+            forward_to_log_hook(hook, L::format_line(plain_time_buffer, level, context, msg, args...).c_str());
         }
 
-        if(log_to_stdout) {
-            L::format_time_ansi(time_buffer, _countof(time_buffer), timeinfo);
+        if(log_to_stdout.load(std::memory_order_relaxed)) {
+            if(have_time) {
+                L::format_time_ansi(time_buffer, _countof(time_buffer), timeinfo);
+            }
             L::console_write(L::format_line_ansi(time_buffer, level, context, msg, args...).c_str());
         } else {
-            L::format_time(time_buffer, _countof(time_buffer), timeinfo);
+            if(have_time) {
+                L::format_time(time_buffer, _countof(time_buffer), timeinfo);
+            }
             L::debug_write(L::format_line(time_buffer, level, context, msg, args...).c_str());
         }
     }
@@ -260,13 +305,9 @@ namespace imageview::logger
 
 //////////////////////////////////////////////////////////////////////
 
-#define LOG_NOP \
-    do {        \
-    } while(false)
-
 #define LOG_EMIT_MESSAGE(_level, _msg, ...)                                                                          \
     do {                                                                                                             \
-        if(imageview::logger::log_level >= imageview::logger::level::_level) {                                       \
+        if(imageview::logger::log_level.load(std::memory_order_relaxed) >= imageview::logger::level::_level) {       \
             imageview::logger::emit_log_message<__log_context>(imageview::logger::level::_level, _msg, __VA_ARGS__); \
         }                                                                                                            \
     } while(false)
@@ -315,9 +356,8 @@ namespace imageview::logger
 
 #else    // DISABLE_LOGGING
 
-#define LOG_CONTEXT(...) LOG_NOP
-#define LOG_LEVEL(...) LOG_NOP
-#define LOG_SETLEVEL(...) LOG_NOP
+#define LOG_CONTEXT(...) static_assert(true)
+#define LOG_SET_LEVEL(...) LOG_NOP
 #define LOG_DEBUG(...) LOG_NOP
 #define LOG_VERBOSE(...) LOG_NOP
 #define LOG_INFO(...) LOG_NOP
