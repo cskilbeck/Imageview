@@ -33,12 +33,13 @@ namespace imageview::file
 
     struct info
     {
-        info(std::wstring const &n, uint64 d) throw() : name(n), date(d)
+        info(std::wstring const &n, uint64 d, DWORD attr = 0) throw() : name(n), date(d), attributes(attr)
         {
         }
 
         std::wstring name;
         uint64 date;
+        DWORD attributes;    // FILE_ATTRIBUTE_xxx
     };
 
     struct folder_scan_result

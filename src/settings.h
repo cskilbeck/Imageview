@@ -135,6 +135,9 @@ namespace imageview
         HRESULT save();
         HRESULT load();
 
+        // fix up values which parse ok but aren't usable
+        void sanitize();
+
         // name/value access using the same string format as the registry
         HRESULT get_all(std::vector<std::pair<std::wstring, std::wstring>> &values) const;
         HRESULT set_value(std::wstring const &setting_name, std::wstring const &new_value);

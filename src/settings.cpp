@@ -37,45 +37,79 @@ namespace
 
     //////////////////////////////////////////////////////////////////////
 
-    HRESULT load_registry_string(wchar_t const *name, std::wstring &result)
+    HRESULT load_registry_string(HKEY hk, wchar_t const *name, std::wstring &result)
     {
-        HKEY hk;
-        CHK_HR(RegCreateKeyExW(HKEY_CURRENT_USER, registry_key().c_str(), 0, null, 0, KEY_READ | KEY_QUERY_VALUE, null, &hk, null));
-        DEFER(RegCloseKey(hk));
-        DWORD cbsize = 0;
-        if(FAILED(RegQueryValueExW(hk, name, null, null, null, &cbsize))) {
-            LOG_DEBUG(L"Can't RegQueryValueExW({}", name);
-            return S_FALSE;
+        // returns S_FALSE if the value doesn't exist (so the default is kept)
+        for(int attempt = 0; attempt < 3; ++attempt) {
+
+            DWORD cbsize = 0;
+            LSTATUS status = RegGetValueW(hk, null, name, RRF_RT_REG_SZ, null, null, &cbsize);
+            if(status == ERROR_FILE_NOT_FOUND) {
+                return S_FALSE;
+            }
+            CHK_LSTATUS(status);
+
+            result.resize(cbsize / sizeof(wchar) + 1);
+            cbsize = static_cast<DWORD>(result.size() * sizeof(wchar));
+
+            status = RegGetValueW(hk, null, name, RRF_RT_REG_SZ, null, result.data(), &cbsize);
+            if(status == ERROR_MORE_DATA) {
+                continue;    // it changed size between the two calls
+            }
+            CHK_LSTATUS(status);
+
+            // cbsize includes the terminator
+            result.resize(cbsize / sizeof(wchar));
+            while(!result.empty() && result.back() == 0) {
+                result.pop_back();
+            }
+            return S_OK;
         }
-        result.resize(cbsize / sizeof(wchar));
-        CHK_HR(RegGetValueW(HKEY_CURRENT_USER, registry_key().c_str(), name, RRF_RT_REG_SZ, null, result.data(), &cbsize));
-        if(!result.empty() && result.back() == 0) {
-            result.pop_back();
-        }
-        return S_OK;
+        return HRESULT_FROM_WIN32(ERROR_MORE_DATA);
     }
 
     //////////////////////////////////////////////////////////////////////
 
-    HRESULT save_registry_string(wchar_t const *name, std::wstring const &s)
+    HRESULT save_registry_string(HKEY hk, wchar_t const *name, std::wstring const &s)
     {
-        HKEY hk;
-        CHK_HR(RegCreateKeyExW(HKEY_CURRENT_USER, registry_key().c_str(), 0, null, 0, KEY_WRITE, null, &hk, null));
-        DEFER(RegCloseKey(hk));
-        CHK_HR(RegSetValueExW(hk,
-                              name,
-                              0,
-                              REG_SZ,
-                              reinterpret_cast<byte const *>(s.c_str()),
-                              static_cast<DWORD>((s.size() + 1) * sizeof(wchar))));
+        CHK_LSTATUS(RegSetValueExW(hk,
+                                   name,
+                                   0,
+                                   REG_SZ,
+                                   reinterpret_cast<byte const *>(s.c_str()),
+                                   static_cast<DWORD>((s.size() + 1) * sizeof(wchar))));
         return S_OK;
     }
+
+    //////////////////////////////////////////////////////////////////////
+    // closes an HKEY when it goes out of scope
+
+    struct reg_key_t
+    {
+        HKEY hk{ null };
+
+        reg_key_t() = default;
+        reg_key_t(reg_key_t const &) = delete;
+        reg_key_t &operator=(reg_key_t const &) = delete;
+
+        ~reg_key_t()
+        {
+            if(hk != null) {
+                RegCloseKey(hk);
+            }
+        }
+    };
 
     //////////////////////////////////////////////////////////////////////
 
     HRESULT delete_registry_key(std::wstring const &path)
     {
-        CHK_HR(RegDeleteTreeW(HKEY_CURRENT_USER, path.c_str()));
+        LSTATUS status = RegDeleteTreeW(HKEY_CURRENT_USER, path.c_str());
+        if(status == ERROR_FILE_NOT_FOUND) {
+            return S_OK;
+        }
+        CHK_LSTATUS(status);
+        CHK_LSTATUS(RegDeleteKeyW(HKEY_CURRENT_USER, path.c_str()));
         return S_OK;
     }
 
@@ -135,9 +169,15 @@ namespace
 
     //////////////////////////////////////////////////////////////////////
 
-    HRESULT parse_ranged(std::wstring const &value, settings_t::ranged_t &setting)
+    HRESULT parse_ranged(std::wstring const &value, settings_t::ranged_t &setting, uint min_value, uint max_value)
     {
-        return parse_uint(value, setting);
+        uint x;
+        CHK_HR(parse_uint(value, x));
+        if(x < min_value || x > max_value) {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        setting = x;
+        return S_OK;
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -158,10 +198,14 @@ namespace
 
     //////////////////////////////////////////////////////////////////////
 
-    template <typename T> HRESULT parse_enum(std::wstring const &value, T &setting)
+    template <typename T>
+    HRESULT parse_enum(std::wstring const &value, T &setting, settings_ui::enum_id_map const &valid_values)
     {
         uint x;
         CHK_HR(parse_uint(value, x));
+        if(!valid_values.contains(x)) {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
         setting = static_cast<T>(x);
         return S_OK;
     }
@@ -318,16 +362,34 @@ namespace imageview
 
     HRESULT settings_t::load()
     {
+        reg_key_t key;
+        LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, registry_key().c_str(), 0, KEY_READ, &key.hk);
+        if(status == ERROR_FILE_NOT_FOUND) {
+            return S_OK;    // nothing saved yet, keep the defaults
+        }
+        CHK_LSTATUS(status);
+
 #include "settings_reset_decls.h"
 
-#define LOAD_SETTING(name, type)                                     \
-    {                                                                \
-        std::wstring s;                                              \
-        CHK_HR(load_registry_string(L#name, s));                     \
-        if(FAILED((parse_##type(s, name)))) {                        \
-            LOG_ERROR(L"Can't load setting {} (got {})", L#name, s); \
-        }                                                            \
+// a missing value keeps the default, an unreadable or invalid one is logged and keeps the default
+// parse into a temp so a partial parse can't leave a half-written value
+#define LOAD_SETTING_PARSE(name, parse_expr)                                                            \
+    {                                                                                                   \
+        std::wstring s;                                                                                 \
+        HRESULT load_hr = load_registry_string(key.hk, L#name, s);                                      \
+        if(FAILED(load_hr)) {                                                                           \
+            LOG_ERROR(L"Can't read setting {}: {}", L#name, windows_error_message(load_hr));            \
+        } else if(load_hr == S_OK) {                                                                    \
+            auto tmp = name;                                                                            \
+            if(SUCCEEDED(parse_expr)) {                                                                 \
+                name = tmp;                                                                             \
+            } else {                                                                                    \
+                LOG_ERROR(L"Ignoring invalid setting {} = '{}'", L#name, s);                            \
+            }                                                                                           \
+        }                                                                                               \
     }
+
+#define LOAD_SETTING(name, type) LOAD_SETTING_PARSE(name, parse_##type(s, tmp))
 
 #define DECL_SETTING_SECTION(name, string_id) LOAD_SETTING(name, section)
 
@@ -339,15 +401,32 @@ namespace imageview
 
 #define DECL_SETTING_COLOR32(name, string_id, rgba) LOAD_SETTING(name, color32)
 
-#define DECL_SETTING_ENUM(name, string_id, type, enum_names, value) LOAD_SETTING(name, enum)
+#define DECL_SETTING_ENUM(name, string_id, type, enum_names, value) \
+    LOAD_SETTING_PARSE(name, parse_enum(s, tmp, settings_ui::enum_names))
 
-#define DECL_SETTING_RANGED(name, string_id, value, min, max) LOAD_SETTING(name, ranged)
+#define DECL_SETTING_RANGED(name, string_id, value, min, max) LOAD_SETTING_PARSE(name, parse_ranged(s, tmp, min, max))
 
 #define DECL_SETTING_BINARY(name, string_id, type, ...) LOAD_SETTING(name, binary)
 
 #include "settings_fields.h"
 
+#undef LOAD_SETTING
+#undef LOAD_SETTING_PARSE
+
+        sanitize();
+
         return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // fix up values which parse ok but aren't usable
+
+    void settings_t::sanitize()
+    {
+        // checkerboard size is shifted by this, UI cycles it through 0..7
+        if(grid_multiplier > 7) {
+            grid_multiplier = 1;
+        }
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -355,13 +434,17 @@ namespace imageview
 
     HRESULT settings_t::save()
     {
+        reg_key_t key;
+        CHK_LSTATUS(
+            RegCreateKeyExW(HKEY_CURRENT_USER, registry_key().c_str(), 0, null, 0, KEY_WRITE, null, &key.hk, null));
+
 #include "settings_reset_decls.h"
 
-#define SAVE_SETTING(name, type)                 \
-    {                                            \
-        std::wstring s;                          \
-        CHK_HR(to_string_##type(name, s));       \
-        CHK_HR(save_registry_string(L#name, s)); \
+#define SAVE_SETTING(name, type)                         \
+    {                                                    \
+        std::wstring s;                                  \
+        CHK_HR(to_string_##type(name, s));               \
+        CHK_HR(save_registry_string(key.hk, L#name, s)); \
     }
 
 #define DECL_SETTING_SECTION(name, string_id) SAVE_SETTING(name, section)
@@ -431,10 +514,16 @@ namespace imageview
     {
 #include "settings_reset_decls.h"
 
-#define SET_SETTING(name, type)                                  \
-    if(_wcsicmp(setting_name.c_str(), L#name) == 0) {            \
-        return parse_##type(new_value, name);                    \
+#define SET_SETTING_PARSE(name, parse_expr)               \
+    if(_wcsicmp(setting_name.c_str(), L#name) == 0) {     \
+        auto tmp = name;                                  \
+        CHK_HR(parse_expr);                               \
+        name = tmp;                                       \
+        sanitize();                                       \
+        return S_OK;                                      \
     }
+
+#define SET_SETTING(name, type) SET_SETTING_PARSE(name, parse_##type(new_value, tmp))
 
 #define DECL_SETTING_SECTION(name, string_id) SET_SETTING(name, section)
 
@@ -446,15 +535,18 @@ namespace imageview
 
 #define DECL_SETTING_COLOR32(name, string_id, abgr) SET_SETTING(name, color32)
 
-#define DECL_SETTING_ENUM(name, string_id, type, enum_names, value) SET_SETTING(name, enum)
+#define DECL_SETTING_ENUM(name, string_id, type, enum_names, value) \
+    SET_SETTING_PARSE(name, parse_enum(new_value, tmp, settings_ui::enum_names))
 
-#define DECL_SETTING_RANGED(name, string_id, value, min, max) SET_SETTING(name, ranged)
+#define DECL_SETTING_RANGED(name, string_id, value, min, max) \
+    SET_SETTING_PARSE(name, parse_ranged(new_value, tmp, min, max))
 
 #define DECL_SETTING_BINARY(name, string_id, type, ...) SET_SETTING(name, binary)
 
 #include "settings_fields.h"
 
 #undef SET_SETTING
+#undef SET_SETTING_PARSE
 
         return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
     }

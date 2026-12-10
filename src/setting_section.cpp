@@ -19,9 +19,9 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
-    // SECTION setting \ WM_LBUTTONDOWN/DBLCLK
+    // expand or collapse a section
 
-    void on_lbuttondown_setting_section(HWND hwnd, BOOL fDoubleClick, int x, int y, UINT keyFlags)
+    void toggle_section(HWND hwnd)
     {
         section_setting &setting = get_controller<section_setting>(hwnd);
 
@@ -39,6 +39,51 @@ namespace
 
         PostMessage(tab, WM_USER, 0, reinterpret_cast<LPARAM>(&setting));
         post_new_settings();
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // SECTION setting \ WM_LBUTTONDOWN/DBLCLK (clicks just outside the header button)
+
+    void on_lbuttondown_setting_section(HWND hwnd, BOOL fDoubleClick, int x, int y, UINT keyFlags)
+    {
+        toggle_section(hwnd);
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // SECTION setting \ WM_COMMAND - the header is a button so it works with the keyboard too
+
+    void on_command_setting_section(HWND hwnd, int id, HWND hwndCtl, UINT codeNotify)
+    {
+        if(id == IDC_STATIC_SETTING_NAME && (codeNotify == BN_CLICKED || codeNotify == BN_DOUBLECLICKED)) {
+            toggle_section(hwnd);
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // SECTION setting \ WM_DRAWITEM - looks like a centered label, plus a focus rect
+
+    void on_drawitem_setting_section(DRAWITEMSTRUCT const *dis)
+    {
+        if(dis->CtlID != IDC_STATIC_SETTING_NAME) {
+            return;
+        }
+        RECT rc = dis->rcItem;
+        FillRect(dis->hDC, &rc, GetSysColorBrush(COLOR_3DFACE));
+
+        wchar text[256]{};
+        GetWindowTextW(dis->hwndItem, text, _countof(text));
+
+        HFONT font = reinterpret_cast<HFONT>(SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0));
+        HGDIOBJ old_font = SelectObject(dis->hDC, font);
+        SetBkMode(dis->hDC, TRANSPARENT);
+        SetTextColor(dis->hDC, GetSysColor(COLOR_WINDOWTEXT));
+        DrawTextW(dis->hDC, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dis->hDC, old_font);
+
+        if((dis->itemState & ODS_FOCUS) != 0 && (dis->itemState & ODS_NOFOCUSRECT) == 0) {
+            InflateRect(&rc, -1, -1);
+            DrawFocusRect(dis->hDC, &rc);
+        }
     }
 }
 
@@ -66,6 +111,11 @@ namespace imageview::settings_ui
             HANDLE_MSG(dlg, WM_INITDIALOG, on_initdialog_setting);
             HANDLE_MSG(dlg, WM_LBUTTONDOWN, on_lbuttondown_setting_section);
             HANDLE_MSG(dlg, WM_LBUTTONDBLCLK, on_lbuttondown_setting_section);
+            HANDLE_MSG(dlg, WM_COMMAND, on_command_setting_section);
+
+        case WM_DRAWITEM:
+            on_drawitem_setting_section(reinterpret_cast<DRAWITEMSTRUCT const *>(lParam));
+            return TRUE;
         }
         return setting_base_dlgproc(dlg, msg, wParam, lParam);
     }

@@ -26,21 +26,15 @@ HRESULT create_shell_item_from_object(IUnknown *punk, REFIID riid, void **ppv);
 class CDragDropHelper : public IDropTarget
 {
 public:
-    CDragDropHelper()
-        : _pdth(NULL), _pdtobj(NULL), _hwndRegistered(NULL), _dropImageType(DROPIMAGE_LABEL), _pszDropTipTemplate(NULL)
-    {
-        // if exceptions are not enabled then constructors are dumb (they can't do anything that might fail)
+    // constructors can't fail (no exceptions) so all the work is in InitializeDragDropHelper
+    CDragDropHelper() = default;
 
-        if(FAILED(OleInitialize(null))) {
-            return;
-        }
-        if(FAILED(CoCreateInstance(CLSID_DragDropHelper, NULL, CLSCTX_INPROC, IID_PPV_ARGS(&_pdth)))) {
-        }
-    }
+    CDragDropHelper(CDragDropHelper const &) = delete;
+    CDragDropHelper &operator=(CDragDropHelper const &) = delete;
 
-    ~CDragDropHelper()
+    virtual ~CDragDropHelper()
     {
-        SafeRelease(&_pdth);
+        TerminateDragDropHelper();
     }
 
     void SetDropTipTemplate(PCWSTR pszDropTipTemplate)
@@ -48,25 +42,36 @@ public:
         _pszDropTipTemplate = pszDropTipTemplate;
     }
 
+    // OLE must be initialized (OleInitialize) on this thread first
     void InitializeDragDropHelper(HWND hwnd,
-                                  DROPIMAGETYPE dropImageType = DROPIMAGE_LABEL,
+                                  DROPIMAGETYPE dropImageType = DROPIMAGE_COPY,
                                   PCWSTR pszDropTipTemplate = L"View")
     {
         _dropImageType = dropImageType;
         _pszDropTipTemplate = pszDropTipTemplate;
-        if(FAILED(RegisterDragDrop(hwnd, this))) {
-            imageview::log_win32_error(L"RegisterDragDrop failed");
+
+        if(_pdth == NULL) {
+            // optional, just for the drag image and drop tip
+            (void)CoCreateInstance(CLSID_DragDropHelper, NULL, CLSCTX_INPROC, IID_PPV_ARGS(&_pdth));
+        }
+
+        HRESULT hr = RegisterDragDrop(hwnd, this);
+        if(FAILED(hr)) {
+            imageview::log_win32_error(L"RegisterDragDrop failed", static_cast<DWORD>(hr));
         } else {
             _hwndRegistered = hwnd;
         }
     }
 
+    // call before the window is destroyed
     void TerminateDragDropHelper()
     {
         if(_hwndRegistered) {
             RevokeDragDrop(_hwndRegistered);
             _hwndRegistered = NULL;
         }
+        SafeRelease(&_pdtobj);
+        SafeRelease(&_pdth);
     }
 
     HRESULT GetDragDropHelper(REFIID riid, void **ppv)
@@ -82,32 +87,39 @@ public:
     }
 
     // IDropTarget
+
     IFACEMETHODIMP DragEnter(IDataObject *pdtobj, DWORD /* grfKeyState */, POINTL pt, DWORD *pdwEffect)
     {
-        // leave *pdwEffect unchanged, we support all operations
+        SetInterface(&_pdtobj, pdtobj);
+
+        // we only ever read the data: never report MOVE, or the source may delete the original
+        _effect = CanAccept(pdtobj) ? ChooseEffect(*pdwEffect) : DROPEFFECT_NONE;
+        *pdwEffect = _effect;
+
         if(_pdth) {
             POINT ptT = { pt.x, pt.y };
             _pdth->DragEnter(_hwndRegistered, pdtobj, &ptT, *pdwEffect);
         }
-        SetInterface(&_pdtobj, pdtobj);
 
-        IShellItem *psi;
-        HRESULT hr = create_shell_item_from_object(pdtobj, IID_PPV_ARGS(&psi));
-        if(SUCCEEDED(hr)) {
-            PWSTR pszName;
-            hr = psi->GetDisplayName(SIGDN_NORMALDISPLAY, &pszName);
+        if(_effect != DROPEFFECT_NONE) {
+            IShellItem *psi;
+            HRESULT hr = create_shell_item_from_object(pdtobj, IID_PPV_ARGS(&psi));
             if(SUCCEEDED(hr)) {
-                set_drop_tip(pdtobj, _dropImageType, _pszDropTipTemplate ? _pszDropTipTemplate : L"%1", pszName);
-                CoTaskMemFree(pszName);
+                PWSTR pszName;
+                hr = psi->GetDisplayName(SIGDN_NORMALDISPLAY, &pszName);
+                if(SUCCEEDED(hr)) {
+                    set_drop_tip(pdtobj, _dropImageType, _pszDropTipTemplate ? _pszDropTipTemplate : L"%1", pszName);
+                    CoTaskMemFree(pszName);
+                }
+                psi->Release();
             }
-            psi->Release();
         }
         return S_OK;
     }
 
     IFACEMETHODIMP DragOver(DWORD /* grfKeyState */, POINTL pt, DWORD *pdwEffect)
     {
-        // leave *pdwEffect unchanged, we support all operations
+        *pdwEffect = _effect != DROPEFFECT_NONE ? ChooseEffect(*pdwEffect) : DROPEFFECT_NONE;
         if(_pdth) {
             POINT ptT = { pt.x, pt.y };
             _pdth->DragOver(&ptT, *pdwEffect);
@@ -122,47 +134,38 @@ public:
         }
         clear_drop_tip(_pdtobj);
         SafeRelease(&_pdtobj);
+        _effect = DROPEFFECT_NONE;
         return S_OK;
     }
 
     IFACEMETHODIMP Drop(IDataObject *pdtobj, DWORD grfKeyState, POINTL pt, DWORD *pdwEffect)
     {
+        *pdwEffect = CanAccept(pdtobj) ? ChooseEffect(*pdwEffect) : DROPEFFECT_NONE;
+
         if(_pdth) {
             POINT ptT = { pt.x, pt.y };
             _pdth->Drop(pdtobj, &ptT, *pdwEffect);
         }
 
-        IShellItemArray *psia;
-        if(SUCCEEDED(SHCreateShellItemArrayFromDataObject(_pdtobj, IID_PPV_ARGS(&psia)))) {
+        // DragLeave isn't called after Drop
+        clear_drop_tip(_pdtobj);
+        SafeRelease(&_pdtobj);
+        _effect = DROPEFFECT_NONE;
 
-            DEFER(psia->Release());
-            CHK_HR(on_drop_shell_item(psia, grfKeyState));
+        if(*pdwEffect == DROPEFFECT_NONE) {
             return S_OK;
         }
 
-        FORMATETC f{ 0 };
-        f.cfFormat = CF_UNICODETEXT;
-        f.dwAspect = DVASPECT_CONTENT;
-        f.tymed = TYMED_HGLOBAL;
-        f.lindex = -1;
-        STGMEDIUM s{ 0 };
-        CHK_HR(pdtobj->GetData(&f, &s));
-
-        if(s.tymed == TYMED_HGLOBAL) {
-
-            void *p = GlobalLock(s.hGlobal);
-            DEFER(GlobalUnlock(p));
-            return on_drop_string(reinterpret_cast<wchar const *>(p));
+        HRESULT hr = DoDrop(pdtobj, grfKeyState);
+        if(FAILED(hr)) {
+            *pdwEffect = DROPEFFECT_NONE;
+            (void)OnDropError(pdtobj);
         }
-
-        CHK_HR(OnDropError(pdtobj));
         return S_OK;
     }
 
-    long refcount{ 0 };
-
     //////////////////////////////////////////////////////////////////////
-    // DragDropHelper stuff
+    // the object has static lifetime, so refcounting doesn't free it
 
     IFACEMETHODIMP QueryInterface(REFIID riid, void **ppv)
     {
@@ -173,42 +176,107 @@ public:
         return QISearch(this, qit, riid, ppv);
     }
 
-    //////////////////////////////////////////////////////////////////////
-
     IFACEMETHODIMP_(ULONG) AddRef()
     {
         return InterlockedIncrement(&refcount);
     }
 
-    //////////////////////////////////////////////////////////////////////
-
     IFACEMETHODIMP_(ULONG) Release()
     {
-        long cRef = InterlockedDecrement(&refcount);
-        if(cRef == 0) {
-            delete this;
-        }
-        return cRef;
+        return InterlockedDecrement(&refcount);
     }
 
-private:
+protected:
     // client provides
     virtual HRESULT on_drop_shell_item(IShellItemArray *, DWORD)
     {
         return S_OK;
     }
+
     virtual HRESULT on_drop_string(wchar const *)
     {
         return S_OK;
     }
+
     virtual HRESULT OnDropError(IDataObject * /* pdtobj */)
     {
         return S_OK;
     }
 
-    IDropTargetHelper *_pdth;
-    IDataObject *_pdtobj;
-    DROPIMAGETYPE _dropImageType;
-    PCWSTR _pszDropTipTemplate;
-    HWND _hwndRegistered;
+private:
+    static DWORD ChooseEffect(DWORD allowed)
+    {
+        if(allowed & DROPEFFECT_COPY) {
+            return DROPEFFECT_COPY;
+        }
+        if(allowed & DROPEFFECT_LINK) {
+            return DROPEFFECT_LINK;
+        }
+        return DROPEFFECT_NONE;
+    }
+
+    static FORMATETC TextFormat()
+    {
+        FORMATETC f{};
+        f.cfFormat = CF_UNICODETEXT;
+        f.dwAspect = DVASPECT_CONTENT;
+        f.tymed = TYMED_HGLOBAL;
+        f.lindex = -1;
+        return f;
+    }
+
+    // shell items (files) or text (a path)
+    static bool CanAccept(IDataObject *pdtobj)
+    {
+        if(pdtobj == NULL) {
+            return false;
+        }
+        IShellItemArray *psia;
+        if(SUCCEEDED(SHCreateShellItemArrayFromDataObject(pdtobj, IID_PPV_ARGS(&psia)))) {
+            psia->Release();
+            return true;
+        }
+        FORMATETC f = TextFormat();
+        return pdtobj->QueryGetData(&f) == S_OK;
+    }
+
+    HRESULT DoDrop(IDataObject *pdtobj, DWORD grfKeyState)
+    {
+        IShellItemArray *psia;
+        if(SUCCEEDED(SHCreateShellItemArrayFromDataObject(pdtobj, IID_PPV_ARGS(&psia)))) {
+            HRESULT hr = on_drop_shell_item(psia, grfKeyState);
+            psia->Release();
+            return hr;
+        }
+
+        FORMATETC f = TextFormat();
+        STGMEDIUM s{};
+        HRESULT hr = pdtobj->GetData(&f, &s);
+        if(FAILED(hr)) {
+            return hr;
+        }
+        if(s.tymed == TYMED_HGLOBAL) {
+            wchar const *text = reinterpret_cast<wchar const *>(GlobalLock(s.hGlobal));
+            if(text != NULL) {
+                // the text isn't necessarily null terminated
+                size_t max_chars = GlobalSize(s.hGlobal) / sizeof(wchar);
+                hr = on_drop_string(std::wstring(text, wcsnlen(text, max_chars)).c_str());
+                GlobalUnlock(s.hGlobal);
+            } else {
+                hr = HRESULT_FROM_WIN32(GetLastError());
+            }
+        } else {
+            hr = DV_E_TYMED;
+        }
+        ReleaseStgMedium(&s);
+        return hr;
+    }
+
+    long refcount{ 0 };
+    IDropTargetHelper *_pdth{ NULL };
+    IDataObject *_pdtobj{ NULL };
+    DROPIMAGETYPE _dropImageType{ DROPIMAGE_COPY };
+    PCWSTR _pszDropTipTemplate{ NULL };
+    HWND _hwndRegistered{ NULL };
+    DWORD _effect{ DROPEFFECT_NONE };
 };

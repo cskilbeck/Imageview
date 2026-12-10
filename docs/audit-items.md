@@ -118,37 +118,80 @@ python tools/ivctl.py launch --fresh       # add --release to test the Release b
 
 ## P2 - medium
 
-### [ ] IV-07 Registry LSTATUS checked with CHK_HR (errors ignored, uninitialized HKEY)
+### [x] IV-07 Registry LSTATUS checked with CHK_HR (errors ignored, uninitialized HKEY)
 - **Where:** `settings.cpp` `load_registry_string`, `save_registry_string` (`RegCreateKeyExW`, `RegQueryValueExW`, `RegGetValueW`, `RegSetValueExW`).
 - **Fix:** use `CHK_LSTATUS`. Treat `ERROR_FILE_NOT_FOUND` for a value as "use the default", not an error. Initialise `hk`. Also don't create the key when only reading.
 - **Verify:** `launch --fresh`, then `settings` gives defaults and no error lines in `log 0 500 "Can't load setting"`. Make the key read-only (regedit permissions) and quit; the save failure should now be logged or reported.
 
-### [ ] IV-08 EXIF "prompt" mode: message box on worker thread; prefetched images never prompted/rotated
+- **Done:**
+  - `load_registry_string` uses `RegGetValueW` + `CHK_LSTATUS`. A missing value is `S_FALSE` (use the default), and `ERROR_MORE_DATA` is retried.
+  - `save_registry_string` and `reg_key_t` (RAII) checked properly. `delete_registry_key` tolerates not-found.
+  - `load()` opens with `KEY_READ` and doesn't create the key. Each value is parsed into a temporary and validated (see IV-32); bad or unreadable values are logged and the default kept.
+  - `main()` logs a `settings.save()` failure and carries on cleaning up.
+- **Result:** `launch --fresh` gives defaults, no error lines, and no key is created until save. The save-failure path was code-reviewed only (making the key read-only needs an ACL change that was blocked in this environment).
+
+### [x] IV-08 EXIF "prompt" mode: message box on worker thread; prefetched images never prompted/rotated
 - **Where:** `image::decode()`, the EXIF block.
 - **Fix:** decode without the transform and record the orientation on `image_file`. Ask on the UI thread when the image is *displayed*, then apply the rotation there: either reuse the existing rotate/flip view transform, or decode/transform on demand. Support orientations 5 and 7 (transpose/transverse) too; they're currently ignored.
 - **Verify:** `setting image_rotation_option 2` (prompt). `load T/exif/orientation_1.jpg`, then `key right` through all 8 files. Each non-1 file should produce exactly one dialog (`dialogs`), owned by the main window and on the UI thread. After `dialog_click Yes`, `screenshot` shows red top-left. With option 1 (apply), all 8 screenshots show red top-left and `state.view` is 120×80. This covers 5 and 7.
 
-### [ ] IV-09 Bogus colour context: whole file passed as an ICC profile
+- **Done:**
+  - `decode` records `exif_orientation` and applies it itself only in "apply" mode. It no longer reads `settings` (the option travels on `image_file`) and never shows UI.
+  - In "prompt" mode the file is flagged `orientation_pending`. `show_image` posts `WM_EXIF_PROMPT`, and the UI thread asks once (guarded against re-entry), re-finds the file by name after the modal (a nested load could have freed it), and applies `image::apply_orientation`.
+  - TRANSPOSE (5) and TRANSVERSE (7) added. WIC flips before rotating, checked empirically.
+- **Result:**
+  - `tools/check_exif.py`: 8/8 correct in apply mode, and 8/8 in prompt mode answering Yes.
+  - Revisiting cached files doesn't prompt again. "No" leaves the image raw with one prompt per file.
+  - A use-after-free crash from prompting inside `show_image` was found and fixed along the way.
+
+### [x] IV-09 Bogus colour context: whole file passed as an ICC profile
 - **Where:** `image::decode()`, the `CreateColorContext` / `InitializeFromMemory(bytes, file_size)` lines.
 - **Fix:** delete it (it copies the whole file and does nothing). Real colour management is IV-44.
 - **Verify:** decode still works for everything in `T/basic` and `T/exif`. `perf.peak_working_set_mb` is lower when loading a large JPEG.
 
-### [ ] IV-10 Prefetch does synchronous file I/O on the UI thread; hydrates cloud placeholders
+- **Done:** removed the colour-context block (note left pointing at IV-44).
+- **Result:** every fixture in `basic/`, `exif/`, `nav/` and `edge/` still decodes.
+
+### [x] IV-10 Prefetch does synchronous file I/O on the UI thread; hydrates cloud placeholders
 - **Where:** `warm_cache()` → `get_image_file_size()` → `image::get_size()` (WIC opens the file); `file::scan_folder()` attribute filter.
 - **Fix:** move size estimation into the loader thread (estimate after load, or decide cacheability there). Skip `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` / `RECALL_ON_OPEN` files for prefetch (but allow them when explicitly navigated to).
 - **Verify:** `load T/nav/img_15.png`. The `log` lines for "Caching" should come from a non-UI context, and `idle` should answer immediately after `key right` even with `SLOW_THINGS_DOWN`-style delays added to `get_size`.
 
-### [ ] IV-11 Failed files retried on every navigation, with error banners for background prefetches
+- **Done:**
+  - Prefetch is two-step. A worker reads the header size (`start_size_probe` → `WM_PREFETCH_SIZE`), then the UI thread decides whether it fits.
+  - Sizes are reserved while loading (`cache_reserved`) so concurrent prefetches can't overshoot the cache, and remembered per folder (`prefetch_sizes`).
+  - Cloud placeholder files (`RECALL_ON_DATA_ACCESS|RECALL_ON_OPEN`) are skipped for prefetch.
+  - Test hook: `IMAGEVIEW_TEST_SLOW_PROBE=<ms>`.
+- **Result:**
+  - With a 300 ms probe delay, `key right` returns in about 80 ms.
+  - Cache limit 32 MB with 9 MB images: the old build had 111.7 MB in use, the new one 25.8 MB.
+
+### [x] IV-11 Failed files retried on every navigation, with error banners for background prefetches
 - **Where:** `on_file_load_complete()` failure branch, `warm_cache()`.
 - **Fix:** remember failures (e.g. keep a failed `image_file` with its hresult in `loaded_files`, size 0) and don't re-prefetch them. Only show the banner if the failed file was the one requested.
 - **Verify:** copy `T/edge/truncated.png` into a copy of `T/nav` as `img_10b.png`, `load img_09.png`, then `key right`/`key left` a few times. `log 0 500 truncated` shows one load attempt, and `state.message.text` only shows the error while that file is current.
 
-### [ ] IV-12 Images > 16384px silently downscaled; saving writes the downscaled copy
+- **Done:** failed prefetches are remembered (`prefetch_sizes[f] = 0`) and not retried. Background failures are only logged; a banner appears only for the requested file (shared `load_error_message`).
+- **Result:** `nav_bad/` (undecodable `img_05b.png`): no stray banners while navigating near it, one load attempt, and "Can't load file img_05b.png - Unknown file type" when it is the current file.
+
+### [x] IV-12 Images > 16384px silently downscaled; saving writes the downscaled copy
 - **Where:** `constrain_dimensions()`, `image::decode()`, `save_current_image()`.
 - **Fix:** keep the full-resolution pixels (tile the texture, or keep a downscaled texture for display but the original pixels for save, copy and crop). At minimum, show "displaying at N%" and warn before saving a downscaled image. Guard against 0-sized results for extreme aspect ratios.
 - **Verify:** `load T/edge/huge_17000x100.png`, then `save <tmp>/h.png`. `magick identify` must report 17000×100. `T/edge/tall_100x20000.png` likewise. `state.current_file.width` should report the true size.
 
-### [ ] IV-13 Drag/drop: effect not set, leaks, wrong unlock handle, `delete this` on a static
+- **Done:**
+  - Pixels are kept at full resolution (save, copy and crop are lossless) unless decoded size > 1 GB, which falls back to a 16384 downscale on load.
+  - The GPU texture gets an area-averaged downscaled copy when a side exceeds 16384.
+  - Title and banner show the real (rotated) size, plus "(shown at N%)". Copy says "at display resolution". The pixel readout maps texture to image coordinates.
+  - Saving an image that was reduced on load asks first.
+  - `constrain_dimensions` never returns 0.
+  - `state.current_file` gains `source_width/height` and `downscaled_on_load`.
+- **Result:**
+  - Old build saves `huge_17000x100` as 16384×96 (rotated 96×16384) and `tall_100x20000` as 81×16384.
+  - New build saves 17000×100, 100×17000 and 100×20000.
+  - A 17000×17000 image falls back to 16384² with the title "17000x17000 (shown at 96%)".
+
+### [x] IV-13 Drag/drop: effect not set, leaks, wrong unlock handle, `delete this` on a static
 - **Where:** `drag_drop.h` `CDragDropHelper::DragEnter/DragOver/Drop/Release`, plus `file_dropper` global.
 - **Fix:**
   - Set `*pdwEffect = DROPEFFECT_COPY` (or `DROPEFFECT_NONE` for unusable data) in all three callbacks; never leave MOVE in the mask.
@@ -158,63 +201,157 @@ python tools/ivctl.py launch --fresh       # add --release to test the Release b
   - Move `OleInitialize` out of the static constructor into `main()`, with a matching `RevokeDragDrop`/`OleUninitialize`.
 - **Verify:** manual: drag a file from Explorer on the same drive. The cursor shows Copy (not Move) and the source file still exists afterwards. Add automation `drop <path>` that calls `on_drop_shell_item` with a shell item array to cover the load path.
 
-### [ ] IV-14 Mouse wheel zoom ignores small deltas (precision touchpads)
+- **Done:** rewrote `CDragDropHelper`:
+  - Only COPY (or LINK) is ever reported, and NONE for data it can't use.
+  - `Drop` releases `_pdtobj` and clears the drop tip.
+  - `GetData` is unlocked and released, and the text is length-bounded.
+  - Static lifetime, so `Release` doesn't delete.
+  - `OleInitialize`/`OleUninitialize` live in `main()`; the drop target is revoked in `WM_DESTROY`.
+  - New automation `drop <path> | drop text:<string>` goes through the real `IDropTarget` methods and reports the effects.
+- **Result:**
+  - Offering COPY|MOVE|LINK gives COPY for files and text paths, and NONE on drop for non-path text.
+  - 200 drops: handles flat after warm-up (745 → 761 → 761), GDI/USER flat.
+
+### [x] IV-14 Mouse wheel zoom ignores small deltas (precision touchpads)
 - **Where:** `OnMouseWheel()`: `zDelta * 10 / WHEEL_DELTA`.
 - **Fix:** do the zoom maths in float, or accumulate the remainder.
 - **Verify:** `load T/basic/red_64x48.png`, `wheel 640 360 8` ×15, `wait_idle`. `state.view.zoom` must be > 1 (today it stays at 1).
 
-### [ ] IV-15 CF_DIB paste builds a wrong BMP header for V4/V5 headers and palettised DIBs
+- **Done:** `do_zoom` takes a float percentage; the wheel uses `zDelta * 10.0f / WHEEL_DELTA`.
+- **Result:** 15 wheel events of delta 8: zoom stayed 1.0 on the old build and reached 1.105 on the new.
+
+### [x] IV-15 CF_DIB paste builds a wrong BMP header for V4/V5 headers and palettised DIBs
 - **Where:** `on_paste()` CF_DIB branch.
 - **Fix:** compute `bfOffBits = sizeof(BITMAPFILEHEADER) + biSize + color table (biClrUsed, or 1<<biBitCount for ≤8bpp) + (BI_BITFIELDS && biSize == 40 ? 12 : 0)`. Check the buffer is at least `sizeof(BITMAPINFOHEADER)` before reading it. Consider preferring CF_DIBV5.
 - **Verify:** needs an automation `set_clipboard_dib <bmp file> [v5]` helper (or a small Python ctypes script) to put 8bpp, 24bpp and V5 DIBs on the clipboard, then `paste` and `screenshot`/`state` for each.
 
-### [ ] IV-16 Settings dialog has no keyboard navigation
+- **Done:** `bfOffBits` = header size (V4/V5 aware) + masks (only for 40-byte headers with BITFIELDS/ALPHABITFIELDS) + colour table (`biClrUsed`, or `1 << bpp` for ≤ 8 bpp). Short buffers and bad `biSize` are rejected before reading.
+- **Result:**
+  - Test DIBs: 24 bpp, 32 bpp BITFIELDS, 8 bpp with a 4-entry and a 256-entry palette, and a V5 header.
+  - All paste correctly on the new build. V5 failed on the old build ("image is unrecognized").
+  - Truncated and oversized headers now give "data is invalid" instead of reading past the buffer.
+
+### [x] IV-16 Settings dialog has no keyboard navigation
 - **Where:** `settings_ui::handle_dialog_message()`, main message loop.
 - **Fix:** call `IsDialogMessageW(settings_dlg, &msg)` in the loop (keep the Esc handling).
 - **Verify:** `post settings`, then with the dialog focused press Tab and check focus moves (manual, or add an automation `focus` query returning the class and ID of `GetFocus()` for the dialog's thread).
 
-### [ ] IV-17 Cursor can stay hidden; capture state not reset on deactivate
+- **Done:**
+  - Main loop body factored into `dispatch_message`. `handle_dialog_message` calls `IsDialogMessageW` and scrolls the focused control into view.
+  - All child dialogs are `DS_CONTROL`, and bool checkboxes got `WS_TABSTOP`.
+  - Section headers are owner-drawn buttons (they look the same, plus a focus rect), so Space/Enter toggle them.
+  - Rows of collapsed sections are hidden, not just clipped. Focus moves to the header when its section collapses.
+  - Ctrl+Tab / Ctrl+Shift+Tab switch pages.
+  - New automation: `focus [settings]` and `focus_key <key> [shift] [ctrl]`.
+- **Result:**
+  - Before: Tab never moved focus.
+  - After: Tab cycles Revert plus the 6 headers when collapsed, and 67 stops when all expanded. Space toggles sections and checkboxes (e.g. `auto_paste`). Esc still closes. Ctrl+Tab reaches About, and Tab then reaches Copy.
+  - Follow-up: the bool checkbox has no caption, so it shows no focus rectangle.
+
+### [x] IV-17 Cursor can stay hidden; capture state not reset on deactivate
 - **Where:** `on_mouse_button_down/up` (`ShowCursor` pairing), `OnActivateApp`, no `WM_CAPTURECHANGED` handler.
 - **Fix:** track "cursor hidden by us" in a bool and show/hide only on transitions. Handle `WM_CAPTURECHANGED` (and deactivation) by clearing `mouse_grab`, restoring the cursor and calling `ReleaseCapture`.
 - **Verify:** `mouse_down 640 360 middle`, then `cancel_mode` (simulates losing capture). `state.input.cursor_showing` must be true and `mouse_grab` 0. Also `post settings` while the button is held.
 
-### [ ] IV-18 Cancelled file read returns with overlapped I/O still pending
+- **Done:**
+  - `hide_cursor`/`restore_cursor` only call `ShowCursor` on transitions.
+  - New `abandon_mouse_buttons()` (clear grab, restore cursor, finalise a selection drag) runs on `WM_CAPTURECHANGED` (capture taken by another window) and on deactivation, which also releases capture.
+  - `state.input.cursor_display_count` added.
+- **Result:**
+  - Middle-button down then capture lost: old build left display count −1 and grab=2, so the cursor stayed hidden and later moves kept zooming. New build: 0 and 0.
+  - A second press-and-release with the dialog open no longer drifts the count (old: −2 → −1).
+  - Selection drag interrupted: the selection is finalised instead of following the mouse with no button down.
+  - `WM_ACTIVATEAPP(FALSE)` while held: grab and capture cleared, cursor shown.
+
+### [x] IV-18 Cancelled file read returns with overlapped I/O still pending
 - **Where:** `file::load()`, the `CancelIo` branches.
 - **Fix:** after `CancelIo`, `GetOverlappedResult(file_handle, &overlapped, &n, TRUE)` before returning.
 - **Verify:** code review, plus `kill` during a load of `T/edge/huge_17000x100.png` with `SLOW_THINGS_DOWN 1` shouldn't crash (Debug, App Verifier if available).
 
-### [ ] IV-19 Single-instance check is racy
+- **Done:** every early return after `ReadFile` goes through `abandon_io()`: `CancelIoEx` then `GetOverlappedResult(..., TRUE)`, so the buffer, the stack `OVERLAPPED` and the event outlive the I/O. Also covers the error and `WAIT_ABANDONED` branches.
+- **Result:** code review. An in-flight cancel can't be produced reliably on a local disk (reads of a 137 MB file finish before `quit` arrives). Quitting during loads of 137 MB files: 12/12 clean exits on Debug.
+
+### [x] IV-19 Single-instance check is racy
 - **Where:** `main()`, the `reuse_window` / `FindWindowW` block.
 - **Fix:** named mutex (`CreateMutexW` + `ERROR_ALREADY_EXISTS`) as the primary check. If another instance holds it, wait briefly for its window to appear, then forward the command line.
 - **Verify:** start 5 instances at once with the same `IMAGEVIEW_AUTOMATION=multi` env and different files, e.g. a PowerShell loop of `Start-Process` (test instances only find each other). Exactly one `imageview.exe` process remains and its `state.current_file` is one of the files.
 
-### [ ] IV-20 App silently exits if `GetPhysicallyInstalledSystemMemory` fails
+- **Done:**
+  - Named mutex `Local\<window class>_instance` (so automation instances stay separate).
+  - The owner is the instance. Others wait (up to 10 s) for its window and forward the command line, or take over if the owner exits first.
+  - Released before relaunch-as-admin.
+- **Result:** 5 instances started at once with `reuse_window` on:
+  - old: 5 survivors in 5/5 runs;
+  - new: exactly 1 survivor in 5/5 runs, the others exit 0 after forwarding;
+  - `reuse_window` off: all 3 instances run.
+
+### [x] IV-20 App silently exits if `GetPhysicallyInstalledSystemMemory` fails
 - **Where:** `main()`.
 - **Fix:** don't `CHK_BOOL` it; fall back to `GlobalMemoryStatusEx` and log.
 - **Verify:** code review (fails on some VMs / bad SMBIOS).
 
-### [ ] IV-21 Out-of-memory = abort (exceptions disabled), unbounded allocations
+- **Done:** on failure, log and fall back to `GlobalMemoryStatusEx().ullTotalPhys`; the value is only displayed on the About page.
+- **Result:** code review (can't make the call fail here).
+
+### [x] IV-21 Out-of-memory = abort (exceptions disabled), unbounded allocations
 - **Where:** `file::load()` (up to 4 GB), `image::decode()` (1 GB pixels + 1 GB IWICBitmap for EXIF), `image::save()` (full copy), prefetch concurrency.
 - **Fix:** check sizes against available memory before allocating, and use non-throwing allocation (`new (std::nothrow)`, or `VirtualAlloc` for big buffers) so failures become HRESULTs. Avoid the extra copy in `save()`. Bound concurrent decodes.
 - **Verify:** `load` a ~2 GB file, or a 16384×16384 PNG with `setting cache_size_mb 16`. The app shows an error banner instead of disappearing (`ivctl ping` still answers).
 
-### [ ] IV-22 Data races: `localize()` cache and `settings` read from worker threads
+- **Done:**
+  - `check_can_allocate` / `resize_buffer` (util) commit-probe big allocations with `VirtualAlloc` (respects job limits and the page file, plus 64 MB headroom) and return `E_OUTOFMEMORY` instead of throwing.
+  - Used for the file read buffer, decode pixels, the EXIF-orientation copy, the oversize-texture downscale, crop and clipboard reads.
+  - `save()` no longer makes its own full copy.
+  - Concurrent decodes are bounded by IV-24.
+- **Result:** under a Job-object memory limit:
+  - old: loading a 17000² image at 600 MB killed the process;
+  - new: banner "Can't load file … Not enough memory resources", the next load works, clean exit;
+  - a 137 MB file at 200 MB: same.
+  - `GlobalMemoryStatusEx` turned out to ignore job limits, which is why a commit probe is used.
+
+### [x] IV-22 Data races: `localize()` cache and `settings` read from worker threads
 - **Where:** `localize()` static `unordered_map`; `image::decode()` reads `settings.image_rotation_option`.
 - **Fix:** pre-load the string table at startup (or guard with a mutex/SRW lock). Pass the needed settings into the decode request by value.
 - **Verify:** code review. Run the IV-03 navigation stress with a Debug build under App Verifier / ThreadSanitizer-equivalent if available.
 
-### [ ] IV-23 Error macros turn some failures into S_OK; CRT errors reported via GetLastError
+- **Done:**
+  - `localize()` no longer caches; `LoadStringW` with length 0 returns a read-only pointer into the resource, which is thread-safe.
+  - `decode` no longer reads `settings` (IV-08).
+  - No worker-thread code reads `settings` (the cache-limit reads are all on the UI thread).
+- **Result:** code review; strings still appear (e.g. the load-error banners above).
+
+### [x] IV-23 Error macros turn some failures into S_OK; CRT errors reported via GetLastError
 - **Where:** `util.h` `_DO_BOOL` (returns `log_win32_error(..., 0)` = `S_OK` when `GetLastError()==0`), `file.cpp` `get_path_parts` (`_wsplitpath_s` errno → `GetLastError`), `get_window_text` on empty text.
 - **Fix:** `_DO_BOOL` should return `E_FAIL` (or `HRESULT_FROM_WIN32(ERROR_GEN_FAILURE)`) when the last error is 0. `get_path_parts` should map errno with `HRESULT_FROM_WIN32(ERROR_BAD_PATHNAME)`. `get_window_text` should treat length 0 as an empty string, not an error.
 - **Verify:** `load` a path longer than 260 chars (create it with `\\?\` in Python) and check for a clear error. `state` on a window with an empty title.
 
-### [ ] IV-24 One OS thread per prefetch; 113 threads observed
+- **Done:**
+  - `log_win32_error` and `display_error` return `E_FAIL` when the last error is 0.
+  - `get_path_parts` sizes its buffers to the path (so `\\?\` long paths work) and maps the `_wsplitpath_s` errno to `ERROR_FILENAME_EXCED_RANGE`/`ERROR_BAD_PATHNAME`.
+  - `get_window_text` treats an empty string as success.
+- **Result:**
+  - A 425-character `\\?\` path: old build failed with a random error and showed no message. New build loads it, scans the folder (2 files) and navigates.
+  - Clearing a settings edit box: the old build logged `ERROR 00000000 (GetWindowTextLengthW)`, the new one logs nothing.
+
+### [x] IV-24 One OS thread per prefetch; 113 threads observed
 - **Where:** `start_file_loader()` → `thread_pool.create_thread()` for every load.
 - **Observed:** `perf.threads` = 113 after viewing 5 small images. Some will be driver/D3D/WIC threads; needs investigating.
 - **Fix:** bounded worker pool (e.g. `min(4, cores)`) with a priority queue (requested file first, then nearest neighbours). Cancel stale prefetches when the folder changes.
 - **Verify:** `perf.threads` before and after navigating `T/nav` end to end. It should stay roughly constant and much lower.
 
 ---
+
+- **Investigated:** new automation `threads` groups threads by start module. The app has 4 threads of its own. The NVIDIA D3D11 driver (`nvwgf2umx.dll`) had 69 at startup and 103 after the first texture. Loader threads are short-lived and didn't accumulate.
+- **Done:**
+  - `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`: renders from one thread, on demand.
+  - Prefetch loads and size probes go through a bounded queue (`thread_pool.queue_work`, `clamp(cores/2, 2, 4)` transient workers, nearest-first order). Requested loads still get their own thread immediately.
+  - If a requested file is still queued, it is taken out and loaded at once (no size probe).
+  - Queued work is dropped at shutdown.
+  - `idle` reports `prefetch_queued`/`prefetch_running`.
+- **Result:**
+  - Threads 115 → 48. Screenshots are pixel-identical, navigation timing is unchanged (noise), and private memory is 4 MB lower.
+  - With a 300 ms probe delay: peak 4 running and 13 queued. Requesting the last-queued neighbour takes about 90 ms (old unbounded build: about 310 ms).
+  - Quit with queued slow probes waits only for the running ones (0.66 s).
 
 ## P3 - low / correctness nits
 
@@ -253,11 +390,14 @@ python tools/ivctl.py launch --fresh       # add --release to test the Release b
 - **Fix:** set `length = sizeof(WINDOWPLACEMENT)` before each `GetWindowPlacement`. Validate loaded placement (length, rect non-empty).
 - **Verify:** `launch --fresh`, `command fullscreen`, `command fullscreen`, `kill`, `launch`. The window comes back at the same rect (`state.window.window_rect`).
 
-### [ ] IV-32 Settings from the registry not validated (out-of-range enums/ranges)
+### [x] IV-32 Settings from the registry not validated (out-of-range enums/ranges)
 - **Where:** `settings.cpp` `parse_enum`, `parse_ranged`, `parse_uint`.
 - **Problem:** e.g. `zoom_button=7` indexes past `mouse_click[3]`, `dash_length=0` divides by zero, and a large `grid_multiplier` is an undefined shift.
 - **Fix:** validate against the enum maps and the min/max in `settings_fields.h`; fall back to the default.
 - **Verify:** `setting zoom_button 7` and `setting dash_length 0` must fail (or clamp), and the app keeps running.
+
+- **Done** (with IV-07): `parse_ranged`/`parse_enum` validate against `settings_fields.h` min/max and the enum maps. `sanitize()` resets `grid_multiplier > 7`. The automation `setting` command uses the same validation.
+- **Result:** the old build accepted `zoom_button=7`, `dash_length=0` and `grid_multiplier=40` from the registry. The new one logs "Ignoring invalid setting" and keeps the defaults, and `setting zoom_button 7` is rejected.
 
 ### [ ] IV-33 Save: non-atomic overwrite, metadata dropped, stale cache after overwrite; transform order check
 - **Where:** `image::save()`, `save_current_image()`.
@@ -347,9 +487,12 @@ python tools/ivctl.py launch --fresh       # add --release to test the Release b
 These came up while writing the verify steps above. Also added along the way:
 - `message_stats [reset]`: per-message counts for the main window.
 - `ivctl launch --exe PATH`: for A/B runs against an older build.
+- `threads`: thread count grouped by start module (IV-24).
+- `idle` now includes `prefetch_queued`/`prefetch_running`; `state.input.cursor_display_count`; `state.current_file.source_width/height/downscaled_on_load`.
+- Test delays (automation only): `IMAGEVIEW_TEST_SLOW_RECENT_SCAN`, `IMAGEVIEW_TEST_SLOW_PROBE`.
 
 - ~~`simulate_device_lost` (IV-02)~~ done
-- `clipboard` (list formats/sizes) and `set_clipboard_dib` (IV-05, IV-15)
-- `drop <path>` (IV-13)
-- `focus` (IV-16)
+- `clipboard` (list formats/sizes) and `set_clipboard_dib` (IV-05, IV-15): done outside the app with a ctypes script instead
+- ~~`drop <path>` (IV-13)~~ done (`drop <path> | drop text:<string>`)
+- ~~`focus` (IV-16)~~ done (`focus [settings]`, `focus_key <key> [shift] [ctrl]`)
 - a fault-injection flag for `create_texture` (IV-34)

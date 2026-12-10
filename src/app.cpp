@@ -258,6 +258,12 @@ namespace
 
     // cache admin
     uint64 cache_in_use{ 0 };
+
+    // cache space promised to prefetches which are still loading
+    uint64 cache_reserved{ 0 };
+
+    // prefetch size probe results for the current folder (0 = can't be loaded, don't retry)
+    std::unordered_map<std::wstring, uint64> prefetch_sizes;
     std::mutex cache_mutex;
 
     // how many times WM_SHOWWINDOW (because startup hassle)
@@ -354,6 +360,9 @@ namespace
 
     // mouse admin
     int mouse_grab{ 0 };
+
+    // true while the cursor is hidden for zooming (so ShowCursor calls stay balanced)
+    bool cursor_hidden{ false };
     POINT mouse_pos[btn_count] = {};
     POINT mouse_offset[btn_count] = {};
     POINT mouse_click[btn_count] = {};
@@ -502,6 +511,10 @@ namespace
     };
 
     HRESULT show_image(image::image_file *f);
+    void on_exif_prompt();
+    void on_prefetch_size(image::image_file *f);
+    std::wstring load_error_message(std::wstring const &filename, HRESULT hr);
+    HRESULT update_file_index(image::image_file *f);
     HRESULT update_file_index(image::image_file *f);
 
     //////////////////////////////////////////////////////////////////////
@@ -569,6 +582,9 @@ namespace
 
         uint64 file_size;
 
+        // test hook: simulate slow storage (network share, cloud) - see automation.h
+        automation::test_delay(L"IMAGEVIEW_TEST_SLOW_PROBE");
+
         CHK_HR(file::get_size(filename, file_size));
 
         uint32 w, h;
@@ -584,33 +600,41 @@ namespace
     //////////////////////////////////////////////////////////////////////
     // kick off a file loader thread
 
-    void start_file_loader(image::image_file *loader)
+    // requested loads get their own thread right away, prefetches (background) are queued so
+    // only a few run at once and they don't compete with the one the user is waiting for
+
+    void start_file_loader(image::image_file *loader, bool background)
     {
-        thread_pool.create_thread(
-            [](image::image_file *fl) {
+        auto load = [](image::image_file *fl) {
+            LOG_CONTEXT("file_loader");
 
-                LOG_CONTEXT("file_loader");
+            // load the file synchronously to this thread
+            fl->hresult = file::load(fl->filename, fl->bytes, quit_event);
 
-                // load the file synchronously to this thread
-                fl->hresult = file::load(fl->filename, fl->bytes, quit_event);
+            if(SUCCEEDED(fl->hresult)) {
 
-                if(SUCCEEDED(fl->hresult)) {
+                // Need to call this in any thread which uses Windows Imaging Component
+                HRESULT com_hr = CoInitializeEx(null, COINIT_APARTMENTTHREADED);
 
-                    // Need to call this in any thread which uses Windows Imaging Component
-                    (void)CoInitializeEx(null, COINIT_APARTMENTTHREADED);
+                // decode the image
+                fl->hresult = image::decode(fl);
 
-                    // decode the image
-                    fl->hresult = image::decode(fl);
-
+                if(SUCCEEDED(com_hr)) {
                     CoUninitialize();
                 }
+            }
 
-                // let the window know, either way, that the file load attempt is complete, failed or
-                // otherwise
-                WaitForSingleObject(window_created_event, INFINITE);
-                PostMessageW(window, app::WM_FILE_LOAD_COMPLETE, 0, reinterpret_cast<LPARAM>(fl));
-            },
-            loader);
+            // let the window know, either way, that the file load attempt is complete, failed or
+            // otherwise
+            WaitForSingleObject(window_created_event, INFINITE);
+            PostMessageW(window, app::WM_FILE_LOAD_COMPLETE, 0, reinterpret_cast<LPARAM>(fl));
+        };
+
+        if(background) {
+            thread_pool.queue_work(loader, [=]() { load(loader); });
+        } else {
+            thread_pool.create_thread(load, loader);
+        }
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -656,6 +680,73 @@ namespace
     //////////////////////////////////////////////////////////////////////
     // warm the cache by loading N files either side of the current one
 
+    //////////////////////////////////////////////////////////////////////
+    // make room for a prefetch of `size` bytes if possible
+
+    bool prefetch_fits(uint64 size)
+    {
+        uint64 cache_size = settings.cache_size_mb * 1048576llu;
+        trim_cache(cache_reserved + size);
+        return (cache_in_use + cache_reserved + size) <= cache_size;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // prefetch step 1 (worker thread): read the headers to find out how big it will be
+    // (this used to be done on the UI thread)
+
+    void start_size_probe(image::image_file *loader)
+    {
+        thread_pool.queue_work(loader, [fl = loader]() {
+            LOG_CONTEXT("prefetch");
+
+            HRESULT com_hr = CoInitializeEx(null, COINIT_APARTMENTTHREADED);
+
+            uint64 size = 0;
+            if(FAILED(get_image_file_size(fl->filename, &size))) {
+                size = 0;
+            }
+            fl->estimated_size = size;
+
+            if(SUCCEEDED(com_hr)) {
+                CoUninitialize();
+            }
+
+            WaitForSingleObject(window_created_event, INFINITE);
+            PostMessageW(window, app::WM_PREFETCH_SIZE, 0, reinterpret_cast<LPARAM>(fl));
+        });
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // prefetch step 2 (UI thread): the size is known, load it if it fits in the cache
+    // (or if it's been requested in the meantime)
+
+    void on_prefetch_size(image::image_file *f)
+    {
+        prefetch_sizes[f->filename] = f->estimated_size;
+
+        bool const wanted = f == requested_file;
+
+        // must still be in the current folder (unless it's been asked for)
+        bool const in_folder = SUCCEEDED(update_file_index(f));
+
+        if(wanted || (in_folder && f->estimated_size != 0 && prefetch_fits(f->estimated_size))) {
+
+            if(!wanted) {
+                f->reserved_size = f->estimated_size;
+                cache_reserved += f->reserved_size;
+                LOG_DEBUG(L"Caching {} ({} bytes)", f->filename, f->estimated_size);
+            }
+            start_file_loader(f, !wanted);
+            return;
+        }
+
+        loading_files.erase(f->filename);
+        delete f;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // prefetch files around the current one
+
     HRESULT warm_cache()
     {
         // if it's a normal file in the current folder
@@ -668,33 +759,43 @@ namespace
 
                 int y = current_file->index - (i + 2) / 2 * ((i & 1) * 2 - 1);
 
-                if(y >= 0 && y < (int)current_folder_scan->files.size()) {
+                if(y < 0 || y >= (int)current_folder_scan->files.size()) {
+                    continue;
+                }
 
-                    std::wstring this_file = current_folder_scan->path + L"\\" + current_folder_scan->files[y].name;
+                file::info const &info = current_folder_scan->files[y];
 
-                    if(loading_files.find(this_file) == loading_files.end() &&
-                       loaded_files.find(this_file) == loaded_files.end()) {
+                // don't download cloud files (OneDrive etc) just to prefetch them
+                if((info.attributes & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0) {
+                    continue;
+                }
 
-                        // remove things from cache until it's <= cache_size + required size
+                std::wstring this_file = current_folder_scan->path + L"\\" + info.name;
 
-                        uint64 img_size;
-                        if(SUCCEEDED(get_image_file_size(this_file, &img_size))) {
+                if(loading_files.contains(this_file) || loaded_files.contains(this_file)) {
+                    continue;
+                }
 
-                            size_t cache_size = settings.cache_size_mb * 1048576llu;
+                // size already known? then decide now, else probe it on a worker thread
+                auto known = prefetch_sizes.find(this_file);
+                if(known != prefetch_sizes.end() && (known->second == 0 || !prefetch_fits(known->second))) {
+                    continue;
+                }
 
-                            trim_cache(img_size);
+                image::image_file *cache_file = new image::image_file();
+                cache_file->filename = this_file;
+                cache_file->is_cache_load = true;
+                cache_file->rotation_option = settings.image_rotation_option;
+                loading_files[this_file] = cache_file;
 
-                            if((cache_in_use + img_size) <= cache_size) {
-
-                                LOG_DEBUG(L"Caching {} at {}", this_file, y);
-                                image::image_file *cache_file = new image::image_file();
-                                cache_file->filename = this_file;
-                                cache_file->is_cache_load = true;
-                                loading_files[this_file] = cache_file;
-                                start_file_loader(cache_file);
-                            }
-                        }
-                    }
+                if(known != prefetch_sizes.end()) {
+                    cache_file->estimated_size = known->second;
+                    cache_file->reserved_size = known->second;
+                    cache_reserved += known->second;
+                    LOG_DEBUG(L"Caching {} ({} bytes)", this_file, known->second);
+                    start_file_loader(cache_file, true);
+                } else {
+                    start_size_probe(cache_file);
                 }
             }
         }
@@ -740,6 +841,7 @@ namespace
             current_folder = folder;
             current_folder_scan.reset();
             current_file_cursor = -1;
+            prefetch_sizes.clear();
 
             for(auto &fl : loaded_files) {
                 fl.second->index = -1;
@@ -781,6 +883,12 @@ namespace
         if(found != loading_files.end()) {
             LOG_DEBUG(L"In progress {}", name);
             requested_file = found->second;
+            // if it's a prefetch (size probe or load) still waiting in the queue, take it out
+            // and load it right now (no need to check the size, it's wanted regardless)
+            if(thread_pool.remove_work(found->second)) {
+                LOG_DEBUG(L"Loading queued prefetch {} now", name);
+                start_file_loader(found->second, false);
+            }
             return S_OK;
         }
 
@@ -793,6 +901,7 @@ namespace
 
         image::image_file *fl = new image::image_file();
         fl->filename = fullpath;
+        fl->rotation_option = settings.image_rotation_option;
         loading_files[fullpath] = fl;
 
         // when this file arrives, please display it
@@ -919,6 +1028,45 @@ namespace
     //////////////////////////////////////////////////////////////////////
     // SetWindowText with ** admin ** prepender and current filename
 
+    //////////////////////////////////////////////////////////////////////
+    // percentage of the image's real size the texture is shown at (100 unless it was too big)
+
+    int display_scale_percent()
+    {
+        if(current_file == null || actual_texture_width == 0) {
+            return 100;
+        }
+        uint source_w = current_file->source_width != 0 ? current_file->source_width : current_file->img.width;
+        if(source_w == 0) {
+            return 100;
+        }
+        return std::clamp(static_cast<int>((uint64)actual_texture_width * 100 / source_w), 1, 100);
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // " 1920x1080" (as rotated) or " 17000x100 (shown at 96%)"
+
+    std::wstring dims_text()
+    {
+        if(current_file == null) {
+            return {};
+        }
+        uint w = current_file->source_width != 0 ? current_file->source_width : current_file->img.width;
+        uint h = current_file->source_height != 0 ? current_file->source_height : current_file->img.height;
+        if(rotation == rotate_90 || rotation == rotate_270) {
+            std::swap(w, h);
+        }
+        // TODO (chs): localize 'x', 'shown at'
+        std::wstring text = std::format(L"{}x{}", w, h);
+        int percent = display_scale_percent();
+        if(percent < 100) {
+            text += std::format(L" (shown at {}%)", percent);
+        }
+        return text;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
     HRESULT setup_window_text()
     {
         std::wstring name(localize(IDS_AppName));
@@ -938,8 +1086,7 @@ namespace
 
                 CHK_HR(file::get_filename(name, name));
             }
-            // TODO (chs): localize 'x'
-            details = std::format(L" {}x{}", texture_width, texture_height);
+            details = L" " + dims_text();
         }
         SetWindowTextW(window, std::format(L"{}{}{}", admin, name, details).c_str());
         return S_OK;
@@ -967,7 +1114,7 @@ namespace
         }
 
         if(fade_time >= 0) {
-            std::wstring msg{ std::format(L"{} {}x{}", current_file->filename, texture_width, texture_height) };
+            std::wstring msg{ std::format(L"{} {}", current_file->filename, dims_text()) };
             set_message(msg, fade_time);
         } else {
             clear_message();
@@ -1061,7 +1208,7 @@ namespace
         }
 
         size_t existing = buffer.size();
-        buffer.resize(size + existing);
+        CHK_HR(resize_buffer(buffer, size + existing));
         memcpy(buffer.data() + existing, data, size);
 
         return S_OK;
@@ -1632,7 +1779,12 @@ namespace
         }
 
         // TODO (chs): localize 'x'
-        set_message(std::format(L"{} {}x{}", localize(IDS_COPIED), w, h), 3);
+        // TODO (chs): localize 'x', 'display resolution'
+        std::wstring copied = std::format(L"{} {}x{}", localize(IDS_COPIED), w, h);
+        if(display_scale_percent() < 100) {
+            copied += std::format(L" (at display resolution, {}%)", display_scale_percent());
+        }
+        set_message(copied, 3);
 
         copy_flashing = true;
         copy_flash_timer.reset();
@@ -2127,7 +2279,9 @@ namespace
     {
         LOG_DEBUG(L"CREATE DEVICE: {}x{}", window_width, window_height);
 
-        UINT create_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        // the app renders from one thread and only when something changes, so the driver's
+        // internal worker threads are just overhead (the NVIDIA driver made ~100 of them)
+        UINT create_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
 
 #if defined(_DEBUG)
         create_flags |= D3D11_CREATE_DEVICE_DEBUG;
@@ -2374,6 +2528,22 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
+    // main loop message handling: dialog navigation, accelerators, dispatch
+
+    void dispatch_message(MSG &msg)
+    {
+        if(settings_ui::handle_dialog_message(&msg)) {
+            return;
+        }
+
+        if(msg.hwnd != window || !TranslateAcceleratorW(window, hotkeys::accelerators, &msg)) {
+
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////
     // paste the clipboard - if it's a bitmap, paste that else if it's
     // a string, try to load that file
 
@@ -2390,6 +2560,7 @@ namespace
 
         image::image_file f;
         f.is_clipboard = true;
+        f.rotation_option = settings.image_rotation_option;
         f.hresult = E_FAIL;
 
         if(IsClipboardFormatAvailable(cf_png)) {
@@ -2402,15 +2573,42 @@ namespace
 
             CHK_HR(append_clipboard_to_buffer(f.bytes, CF_DIB));
 
-            BITMAPFILEHEADER *b = reinterpret_cast<BITMAPFILEHEADER *>(f.bytes.data());
-            BITMAPINFOHEADER *i = reinterpret_cast<BITMAPINFOHEADER *>(b + 1);
-            mem_clear(b);
-            b->bfType = 'MB';
-            b->bfSize = (DWORD)f.bytes.size();
-            b->bfOffBits = sizeof(BITMAPINFOHEADER) + sizeof(BITMAPFILEHEADER);
-            if(i->biCompression == BI_BITFIELDS) {
-                b->bfOffBits += 12;
+            size_t const dib_size = f.bytes.size() - sizeof(BITMAPFILEHEADER);
+            if(dib_size < sizeof(BITMAPINFOHEADER)) {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
             }
+
+            BITMAPINFOHEADER i;
+            memcpy(&i, f.bytes.data() + sizeof(BITMAPFILEHEADER), sizeof(i));
+
+            if(i.biSize < sizeof(BITMAPINFOHEADER) || i.biSize > dib_size) {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+
+            // pixels follow the header (which may be V4/V5), any color masks and the color table
+            size_t offset = i.biSize;
+            if(i.biSize == sizeof(BITMAPINFOHEADER)) {
+                if(i.biCompression == BI_BITFIELDS) {
+                    offset += 3 * sizeof(DWORD);
+                } else if(i.biCompression == 6 /* BI_ALPHABITFIELDS */) {
+                    offset += 4 * sizeof(DWORD);
+                }
+            }
+            size_t colors = i.biClrUsed;
+            if(colors == 0 && i.biBitCount <= 8) {
+                colors = size_t{ 1 } << i.biBitCount;
+            }
+            offset += colors * sizeof(RGBQUAD);
+
+            if(offset > dib_size) {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+
+            BITMAPFILEHEADER b{};
+            b.bfType = 'MB';
+            b.bfSize = static_cast<DWORD>(f.bytes.size());
+            b.bfOffBits = static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + offset);
+            memcpy(f.bytes.data(), &b, sizeof(b));
         }
 
         if(!f.bytes.empty()) {
@@ -2510,7 +2708,7 @@ namespace
         while(get_thread_messages(messages)) {
             for(auto const &msg : messages) {
                 if(msg.message == WM_LOAD_FILE) {
-                    start_file_loader(reinterpret_cast<image::image_file *>(msg.lParam));
+                    start_file_loader(reinterpret_cast<image::image_file *>(msg.lParam), false);
                 }
             }
         }
@@ -2653,12 +2851,23 @@ namespace
     {
         LOG_DEBUG(L"LOADED {}", f->filename);
 
+        // release the cache space reserved for it while it loaded (it's accounted for properly below)
+        cache_reserved -= std::min(cache_reserved, f->reserved_size);
+        f->reserved_size = 0;
+
         if(FAILED(f->hresult)) {
             loading_files.erase(f->filename);
+
+            // don't keep trying to prefetch it
+            prefetch_sizes[f->filename] = 0;
+
+            // only complain if it was asked for, not if it was just a prefetch
             if(requested_file == f) {
                 requested_file = null;
+                set_message(load_error_message(f->filename, f->hresult), 5);
+            } else {
+                LOG_INFO(L"Prefetch of {} failed: {}", f->filename, windows_error_message(f->hresult));
             }
-            set_message(std::format(L"{} {}", f->filename, windows_error_message(f->hresult)), 5);
             delete f;
             return;
         }
@@ -2691,6 +2900,35 @@ namespace
         if(!is_cache_load) {
             warm_cache();
         }
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // hide/show the cursor for zooming - only on transitions, ShowCursor() is a counter
+
+    void hide_cursor()
+    {
+        if(!cursor_hidden) {
+            ShowCursor(FALSE);
+            cursor_hidden = true;
+        }
+    }
+
+    void restore_cursor()
+    {
+        if(cursor_hidden) {
+            ShowCursor(TRUE);
+            cursor_hidden = false;
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // this thread's ShowCursor() counter (>= 0 means the cursor is shown)
+
+    int cursor_display_count()
+    {
+        int count = ShowCursor(TRUE) - 1;
+        ShowCursor(FALSE);
+        return count;
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -3097,7 +3335,7 @@ namespace
 
         } else if(button == settings.zoom_button && !popup_menu_active) {
 
-            ShowCursor(FALSE);
+            hide_cursor();
         }
     }
 
@@ -3185,7 +3423,7 @@ namespace
 
         if(btn == settings.zoom_button) {
 
-            ShowCursor(TRUE);
+            restore_cursor();
             clear_mouse_button(settings.drag_button);    // in case they pressed the drag button while zooming
 
         } else if(btn == settings.select_button) {
@@ -3225,7 +3463,8 @@ namespace
     //////////////////////////////////////////////////////////////////////
     // zoom in or out, focusing on a point
 
-    void do_zoom(POINT pos, int delta)
+    // delta is percent of current size (fractional: precision touchpads send small wheel deltas)
+    void do_zoom(POINT pos, float delta)
     {
         // get normalized position
         float px = (pos.x - current_rect.x) / current_rect.w;
@@ -3357,12 +3596,17 @@ namespace
         f.index = -1;
         f.is_cache_load = true;
         f.view_count = 0;
+        f.orientation_pending = false;
+        f.exif_orientation = 1;
+        f.source_width = width;
+        f.source_height = height;
+        f.downscaled_on_load = false;
 
         D3D11_MAPPED_SUBRESOURCE mapped_resource{};
         CHK_HR(d3d_context->Map(tex.Get(), 0, D3D11_MAP_READ, 0, &mapped_resource));
         DEFER(d3d_context->Unmap(tex.Get(), 0));
 
-        f.pixels.resize(static_cast<size_t>(mapped_resource.RowPitch) * height);
+        CHK_HR(resize_buffer(f.pixels, static_cast<uint64>(mapped_resource.RowPitch) * height));
 
         memcpy(f.pixels.data(), mapped_resource.pData, f.pixels.size());
 
@@ -3467,6 +3711,12 @@ namespace
             }
 
             texel_pos = vec2::rotate(ts, texel_pos, rotation);
+
+            // the texture may be smaller than the image if the image was too big for the GPU
+            if(actual_texture_width != 0 && actual_texture_height != 0) {
+                texel_pos.x *= static_cast<float>(current_file->img.width) / actual_texture_width;
+                texel_pos.y *= static_cast<float>(current_file->img.height) / actual_texture_height;
+            }
 
             byte const *pixel{ null };
             (void)current_file->img.get_pixel(static_cast<uint>(texel_pos.x), static_cast<uint>(texel_pos.y), pixel);
@@ -3994,6 +4244,24 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
+    // if the image was too big to keep at full resolution, saving would lose resolution
+
+    bool confirm_save_downscaled()
+    {
+        if(current_file == null || !current_file->downscaled_on_load) {
+            return true;
+        }
+        // TODO (chs): localize
+        std::wstring msg = std::format(L"This image was too large to keep at full resolution ({}x{}), "
+                                       L"it was reduced to {}x{} when loaded.\r\n\r\nSave the reduced image?",
+                                       current_file->source_width,
+                                       current_file->source_height,
+                                       current_file->img.width,
+                                       current_file->img.height);
+        return message_box(window, msg, MB_YESNO | MB_ICONQUESTION) == IDYES;
+    }
+
+    //////////////////////////////////////////////////////////////////////
     // save the current image (with current flip/rotate applied)
 
     HRESULT save_current_image(std::wstring const &filename)
@@ -4151,7 +4419,8 @@ namespace
                     filename = current_file->filename;
                 }
                 std::wstring chosen_filename;
-                if(SUCCEEDED(dialog::save_file(window, filename, chosen_filename))) {
+                if(SUCCEEDED(dialog::save_file(window, filename, chosen_filename)) &&
+                   confirm_save_downscaled()) {
 
                     HRESULT hr = save_current_image(chosen_filename);
                     if(FAILED(hr)) {
@@ -4613,7 +4882,7 @@ namespace
     {
         POINT pos{ xPos, yPos };
         ScreenToClient(hwnd, &pos);
-        do_zoom(pos, zDelta * 10 / WHEEL_DELTA);
+        do_zoom(pos, zDelta * 10.0f / WHEEL_DELTA);
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -4656,12 +4925,35 @@ namespace
 
     //////////////////////////////////////////////////////////////////////
 
+    //////////////////////////////////////////////////////////////////////
+    // lost the mouse (capture taken away, app deactivated) while buttons were down:
+    // the button up messages won't arrive, so tidy up as if they had
+
+    void abandon_mouse_buttons()
+    {
+        if(mouse_grab != 0) {
+            LOG_DEBUG(L"Mouse buttons abandoned ({:x})", mouse_grab);
+        }
+        if(get_mouse_buttons(settings.select_button)) {
+            drag_selection = false;
+            grabbing_selection = false;
+            normalize_selection();
+        }
+        mouse_grab = 0;
+        restore_cursor();
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
     void OnActivateApp(HWND hwnd, BOOL fActivate, DWORD dwThreadId)
     {
         if(fActivate) {
             snap_mode = snap_mode_t::none;
         } else {
-            mouse_grab = 0;
+            abandon_mouse_buttons();
+            if(GetCapture() == window) {
+                ReleaseCapture();
+            }
         }
     }
 
@@ -4669,6 +4961,9 @@ namespace
 
     void OnDestroy(HWND hwnd)
     {
+        // must be revoked before the window goes away
+        file_dropper.TerminateDragDropHelper();
+
         if(!settings.fullscreen) {
             GetWindowPlacement(window, &settings.window_placement);
             if(settings.window_placement.showCmd == SW_SHOWMINIMIZED ||
@@ -4719,7 +5014,7 @@ namespace
         RAWINPUT *raw = (RAWINPUT *)lpb;
         if(raw->header.dwType == RIM_TYPEMOUSE && get_mouse_buttons(settings.zoom_button) && !popup_menu_active) {
             int delta_y = static_cast<int>(raw->data.mouse.lLastY);
-            do_zoom(mouse_click[settings.zoom_button], std::max(-4, std::min(-delta_y, 4)));
+            do_zoom(mouse_click[settings.zoom_button], static_cast<float>(std::clamp(-delta_y, -4, 4)));
         }
     }
 
@@ -4973,6 +5268,9 @@ namespace
                 .add("decoded", f->is_decoded())
                 .add("width", f->img.width)
                 .add("height", f->img.height)
+                .add("source_width", f->source_width)
+                .add("source_height", f->source_height)
+                .add("downscaled_on_load", f->downscaled_on_load)
                 .add("file_bytes", static_cast<uint64>(f->bytes.size()))
                 .add("total_size", static_cast<uint64>(f->total_size()))
                 .str();
@@ -4999,6 +5297,8 @@ namespace
             return ok_response(json_object{}
                                    .add("idle", idle)
                                    .add("loading", static_cast<uint64>(loading_files.size()))
+                                   .add("prefetch_queued", thread_pool.queued_work_count())
+                                   .add("prefetch_running", thread_pool.running_work_count())
                                    .add("scan_pending", folder_scan_pending())
                                    .add("rect_settled", rect_settled())
                                    .add("copy_flashing", copy_flashing)
@@ -5049,6 +5349,7 @@ namespace
                 .add("texture_height", texture_height)
                 .add("actual_texture_width", actual_texture_width)
                 .add("actual_texture_height", actual_texture_height)
+                .add("display_scale_percent", display_scale_percent())
                 .add("has_texture", image_texture.Get() != null)
                 .add("rotation_degrees", static_cast<int>(rotation) * 90)
                 .add("flip_h", flip_horiz)
@@ -5112,6 +5413,7 @@ namespace
                 .add("snap_mode", static_cast<int>(snap_mode))
                 .add("popup_menu_active", popup_menu_active)
                 .add("cursor_showing", (ci.flags & CURSOR_SHOWING) != 0)
+                .add("cursor_display_count", cursor_display_count())
                 .add_raw("cursor_pos", json_object{}.add("x", cur_mouse_pos.x).add("y", cur_mouse_pos.y).str());
 
             json_object d3d;
@@ -5177,6 +5479,42 @@ namespace
         //////////////////////////////////////////////////////////////////////
         // press a key: if it matches an accelerator, send that WM_COMMAND (like
         // TranslateAccelerator would), else send WM_KEYDOWN/WM_KEYUP
+
+        //////////////////////////////////////////////////////////////////////
+        // which window has the keyboard focus (on this thread)
+
+        json_object focus_info()
+        {
+            HWND f = GetFocus();
+            json_object o;
+            if(f == null) {
+                return o.add("focus", false);
+            }
+            wchar class_name[64]{};
+            GetClassNameW(f, class_name, _countof(class_name));
+            wchar text[128]{};
+            GetWindowTextW(f, text, _countof(text));
+            // if it's a control in a setting row, the row's label is more useful
+            std::wstring label;
+            HWND parent = GetParent(f);
+            if(parent != null) {
+                HWND name = GetDlgItem(parent, IDC_STATIC_SETTING_NAME);
+                if(name != null && name != f) {
+                    wchar l[128]{};
+                    GetWindowTextW(name, l, _countof(l));
+                    label = l;
+                }
+            }
+            HWND top = GetAncestor(f, GA_ROOT);
+            return o.add("focus", true)
+                .add("class", class_name)
+                .add("id", GetDlgCtrlID(f))
+                .add("text", text)
+                .add("row_label", label.substr(0, label.find(L'\r')))
+                .add("visible", IsWindowVisible(f) != FALSE)
+                .add("in_main_window", top == window)
+                .add("in_settings_dialog", top != null && top != window);
+        }
 
         std::string press_key(std::vector<std::wstring> const &args, bool down, bool up)
         {
@@ -5484,6 +5822,132 @@ namespace
                 return ok_response(json_object{}.add_raw("settings", o.str()));
             }
 
+            if(cmd == L"focus") {
+                if(argc > 1) {
+                    // activate the settings dialog like a click would (default control gets the focus)
+                    if(_wcsicmp(args[1].c_str(), L"settings") != 0) {
+                        return error_response("usage: focus [settings]");
+                    }
+                    HWND dlg = settings_ui::dialog_window();
+                    if(dlg == null) {
+                        return error_response("settings dialog isn't open");
+                    }
+                    SetActiveWindow(dlg);
+                    if(GetFocus() == null || GetAncestor(GetFocus(), GA_ROOT) != dlg) {
+                        SetFocus(dlg);
+                    }
+                }
+                return ok_response(focus_info());
+            }
+
+            if(cmd == L"focus_key") {
+                // a key to the focused window, through the main loop's message handling
+                UINT vk;
+                if(!need(1, "") || !lookup_key(args[1], vk)) {
+                    return error_response("usage: focus_key <key> [shift] [ctrl]");
+                }
+                bool shift = false;
+                bool ctrl = false;
+                for(size_t a = 2; a < args.size(); ++a) {
+                    shift |= _wcsicmp(args[a].c_str(), L"shift") == 0;
+                    ctrl |= _wcsicmp(args[a].c_str(), L"ctrl") == 0;
+                }
+                HWND target = GetFocus();
+                if(target == null) {
+                    return error_response("nothing has the focus");
+                }
+                BYTE keys[256];
+                GetKeyboardState(keys);
+                BYTE saved_shift = keys[VK_SHIFT];
+                BYTE saved_ctrl = keys[VK_CONTROL];
+                if(shift || ctrl) {
+                    keys[VK_SHIFT] = shift ? 0x80 : saved_shift;
+                    keys[VK_CONTROL] = ctrl ? 0x80 : saved_ctrl;
+                    SetKeyboardState(keys);
+                }
+                UINT scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+                MSG m{ target, WM_KEYDOWN, vk, static_cast<LPARAM>(1 | (scan << 16)) };
+                dispatch_message(m);
+                // TranslateMessage may have posted WM_CHAR
+                MSG c;
+                while(PeekMessageW(&c, null, WM_CHAR, WM_DEADCHAR, PM_REMOVE)) {
+                    dispatch_message(c);
+                }
+                m = MSG{ GetFocus() != null ? GetFocus() : target, WM_KEYUP, vk,
+                         static_cast<LPARAM>(1 | (scan << 16) | 0xC0000000) };
+                dispatch_message(m);
+                if(shift || ctrl) {
+                    keys[VK_SHIFT] = saved_shift;
+                    keys[VK_CONTROL] = saved_ctrl;
+                    SetKeyboardState(keys);
+                }
+                return ok_response(focus_info());
+            }
+
+            if(cmd == L"drop") {
+                // drop a file (or text:<string>) on the window through the real IDropTarget
+                if(!need(1, "")) {
+                    return error_response("usage: drop <path> | drop text:<string>");
+                }
+                ComPtr<IDataObject> data;
+                if(args[1].starts_with(L"text:")) {
+                    std::wstring text = args[1].substr(5);
+                    HRESULT hr = SHCreateDataObject(null, 0, null, null, IID_PPV_ARGS(&data));
+                    if(FAILED(hr)) {
+                        return error_response(hr, "SHCreateDataObject");
+                    }
+                    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+                    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                    if(h == null) {
+                        return error_response(E_OUTOFMEMORY, "GlobalAlloc");
+                    }
+                    memcpy(GlobalLock(h), text.c_str(), bytes);
+                    GlobalUnlock(h);
+                    FORMATETC f{ CF_UNICODETEXT, null, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+                    STGMEDIUM m{};
+                    m.tymed = TYMED_HGLOBAL;
+                    m.hGlobal = h;
+                    hr = data->SetData(&f, &m, TRUE);
+                    if(FAILED(hr)) {
+                        GlobalFree(h);
+                        return error_response(hr, "SetData");
+                    }
+                } else {
+                    ComPtr<IShellItem> item;
+                    HRESULT hr = SHCreateItemFromParsingName(args[1].c_str(), null, IID_PPV_ARGS(&item));
+                    if(FAILED(hr)) {
+                        return error_response(hr, "SHCreateItemFromParsingName");
+                    }
+                    hr = item->BindToHandler(null, BHID_DataObject, IID_PPV_ARGS(&data));
+                    if(FAILED(hr)) {
+                        return error_response(hr, "BindToHandler(BHID_DataObject)");
+                    }
+                }
+                POINT p{ window_width / 2, window_height / 2 };
+                ClientToScreen(window, &p);
+                POINTL pt{ p.x, p.y };
+                DWORD const offered = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+                DWORD enter_effect = offered;
+                DWORD over_effect = offered;
+                DWORD drop_effect = offered;
+                file_dropper.DragEnter(data.Get(), MK_LBUTTON, pt, &enter_effect);
+                file_dropper.DragOver(MK_LBUTTON, pt, &over_effect);
+                file_dropper.Drop(data.Get(), MK_LBUTTON, pt, &drop_effect);
+                return ok_response(json_object{}
+                                       .add("offered", static_cast<uint32>(offered))
+                                       .add("enter_effect", static_cast<uint32>(enter_effect))
+                                       .add("over_effect", static_cast<uint32>(over_effect))
+                                       .add("drop_effect", static_cast<uint32>(drop_effect)));
+            }
+
+            if(cmd == L"save_settings") {
+                HRESULT hr = settings.save();
+                if(FAILED(hr)) {
+                    return error_response(hr, "save settings");
+                }
+                return ok_response();
+            }
+
             if(cmd == L"setting") {
                 if(!need(1, "")) {
                     return error_response("usage: setting <name> [value]");
@@ -5589,6 +6053,13 @@ namespace
             HANDLE_MSG(hwnd, WM_DESTROY, OnDestroy);
             HANDLE_MSG(hwnd, WM_MENUCHAR, OnMenuChar);
             HANDLE_MSG(hwnd, WM_DPICHANGED, OnDpiChanged);
+        // capture taken away (or released by us, in which case mouse_grab is already 0)
+        case WM_CAPTURECHANGED:
+            if(reinterpret_cast<HWND>(lParam) != hwnd) {
+                abandon_mouse_buttons();
+            }
+            break;
+
         // clipboard delayed rendering for the PNG format (see copy_selection)
         case WM_RENDERFORMAT:
             if(static_cast<UINT>(wParam) == png_clipboard_format()) {
@@ -5645,6 +6116,14 @@ namespace
             on_new_settings(old_settings);
         } break;
 
+        case app::WM_EXIF_PROMPT:
+            on_exif_prompt();
+            break;
+
+        case app::WM_PREFETCH_SIZE:
+            on_prefetch_size(reinterpret_cast<image::image_file *>(lParam));
+            break;
+
         case app::WM_RELAUNCH_AS_ADMIN: {
             relaunch_as_admin = true;
             DestroyWindow(window);
@@ -5668,6 +6147,83 @@ namespace
     //////////////////////////////////////////////////////////////////////
     // actually show an image
 
+    // true while the EXIF prompt is up
+    bool exif_prompt_active{ false };
+
+    //////////////////////////////////////////////////////////////////////
+    // "Can't load foo.png - reason"
+
+    std::wstring load_error_message(std::wstring const &filename, HRESULT hr)
+    {
+        std::wstring err_str;
+
+        // "Component not found" isn't meaningful for unknown file type, override it
+        if(hr == WINCODEC_ERR_COMPONENTNOTFOUND) {
+            err_str = localize(IDS_UNKNOWN_FILE_TYPE);
+        } else {
+            err_str = windows_error_message(hr);
+        }
+
+        std::wstring name;
+        if(FAILED(file::get_filename(filename, name))) {
+            name = filename;
+        }
+        return std::format(L"{} {} - {}", localize(IDS_CANT_LOAD_FILE), name, err_str);
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // EXIF prompt mode: the current image has an orientation tag which hasn't been applied,
+    // ask whether to apply it (on the UI thread, owned by the main window)
+
+    void on_exif_prompt()
+    {
+        if(exif_prompt_active || current_file == null || !current_file->orientation_pending) {
+            return;
+        }
+
+        // ask once per decode, whatever the answer
+        current_file->orientation_pending = false;
+
+        std::wstring const filename = current_file->filename;
+        bool const is_clipboard = current_file->is_clipboard;
+
+        exif_prompt_active = true;
+        int answer = message_box(window, L"Apply EXIF orientation transform?", MB_YESNO | MB_ICONQUESTION);
+        exif_prompt_active = false;
+
+        if(answer == IDYES) {
+
+            // the modal loop may have changed or freed things, so find the file again
+            image::image_file *f = null;
+            if(is_clipboard) {
+                if(clipboard_image_file.filename == filename) {
+                    f = &clipboard_image_file;
+                }
+            } else {
+                auto found = loaded_files.find(filename);
+                if(found != loaded_files.end()) {
+                    f = found->second;
+                }
+            }
+
+            if(f != null && f->is_decoded()) {
+                HRESULT hr = image::apply_orientation(f);
+                if(FAILED(hr)) {
+                    LOG_ERROR(L"Can't apply EXIF orientation to {}: {}", filename, windows_error_message(hr));
+                } else if(f == current_file) {
+                    (void)show_image(f);
+                }
+            }
+        }
+
+        // another image may have been shown while the prompt was up
+        if(current_file != null && current_file->orientation_pending) {
+            PostMessageW(window, app::WM_EXIF_PROMPT, 0, 0);
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
     HRESULT show_image(image::image_file *f)
     {
         rotation = rotate_0;
@@ -5687,6 +6243,12 @@ namespace
 
         if(d3d_device.Get() == null) {
             CHK_HR(create_device());
+        }
+
+        // EXIF prompt mode: ask once it's on screen (see on_exif_prompt)
+        // don't ask here: the message box's modal loop can re-enter show_image and free f
+        if(SUCCEEDED(hr) && f->orientation_pending) {
+            PostMessageW(window, app::WM_EXIF_PROMPT, 0, 0);
         }
 
         // or hresult from create_texture
@@ -5742,25 +6304,56 @@ namespace
             }
 
             if(fade_time >= 0) {
-                std::wstring msg{ std::format(L"{} {}x{}", f->filename, texture_width, texture_height) };
+                std::wstring msg{ std::format(L"{} {}", f->filename, dims_text()) };
                 set_message(msg, fade_time);
             }
 
         } else {
 
-            std::wstring err_str;
-
-            // "Component not found" isn't meaningful for unknown file type, override it
-            if(hr == WINCODEC_ERR_COMPONENTNOTFOUND) {
-                err_str = localize(IDS_UNKNOWN_FILE_TYPE);
-            } else {
-                err_str = windows_error_message(hr);
-            }
-
-            CHK_HR(file::get_filename(f->filename, name));
-            set_message(std::format(L"{} {} - {}", localize(IDS_CANT_LOAD_FILE), name, err_str), 3);
+            set_message(load_error_message(f->filename, hr), 3);
         }
         return hr;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
+    //////////////////////////////////////////////////////////////////////
+    // single instance mode: held by the running instance (see main)
+
+    HANDLE instance_mutex{ null };
+
+    //////////////////////////////////////////////////////////////////////
+    // send our command line (which might be a filename to load) to the existing instance
+
+    void forward_command_line(HWND existing_window, std::wstring const &cmd_line)
+    {
+        if(!cmd_line.empty()) {
+            std::wstring msg_to_send = cmd_line;
+            int argc = 0;
+            wchar **argv = CommandLineToArgvW(cmd_line.c_str(), &argc);
+            if(argv != null) {
+                DEFER(LocalFree(argv));
+                if(argc > 1 && argv[1] != null) {
+                    std::wstring fullpath;
+                    if(SUCCEEDED(file::get_full_path(argv[1], fullpath))) {
+                        msg_to_send = std::format(L"\"{}\" \"{}\"", argv[0], fullpath);
+                    }
+                }
+            }
+
+            COPYDATASTRUCT c;
+            c.cbData = static_cast<DWORD>((msg_to_send.size() + 1) * sizeof(wchar));
+            c.lpData = reinterpret_cast<void *>(msg_to_send.data());
+            c.dwData = static_cast<DWORD>(copydata_t::commandline);
+            SendMessageW(existing_window, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&c));
+        }
+
+        // Some confusion about whether this is legit but
+        // BringWindowToFront doesn't work for top level windows.
+
+        // The target instance also calls this, maybe one of them will work?
+
+        SwitchToThisWindow(existing_window, TRUE);
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -5770,6 +6363,9 @@ namespace
         stopwatch main_stopwatch(L"main");
 
         app::instance = GetModuleHandle(null);
+
+        // test automation: capture log lines from the start (settings load etc)
+        automation::capture_log();
 
         // check for required CPU support (for DirectXMath SIMD)
 
@@ -5782,7 +6378,8 @@ namespace
 
         // com
 
-        CHK_HR(CoInitializeEx(null, COINIT_APARTMENTTHREADED));
+        // OLE (rather than just COM) for drag and drop
+        CHK_HR(OleInitialize(null));
 
         CHK_HR(imageview::get_is_process_elevated(app::is_elevated));
 
@@ -5817,43 +6414,35 @@ namespace
 
         if(settings.reuse_window) {
 
-            // and it's already running
+            // the mutex decides which instance is the one (checking for the window alone is
+            // racy: several instances started at once all find no window and all carry on)
 
-            HWND existing_window = FindWindowW(window_class.c_str(), null);
-            if(existing_window != null) {
+            std::wstring mutex_name = std::format(L"Local\\{}_instance", window_class);
+            instance_mutex = CreateMutexW(null, TRUE, mutex_name.c_str());
+            bool primary = instance_mutex == null || GetLastError() != ERROR_ALREADY_EXISTS;
 
-                // send the existing instance the command line (which might be
-                // a filename to load)
+            // another instance owns it: wait for its window to appear (or for it to exit)
+            ULONGLONG const give_up = GetTickCount64() + 10000;
 
-                if(!cmd_line.empty()) {
-                    std::wstring msg_to_send = cmd_line;
-                    int argc = 0;
-                    wchar **argv = CommandLineToArgvW(cmd_line.c_str(), &argc);
-                    if(argv != null) {
-                        DEFER(LocalFree(argv));
-                        if(argc > 1 && argv[1] != null) {
-                            std::wstring fullpath;
-                            if(SUCCEEDED(file::get_full_path(argv[1], fullpath))) {
-                                msg_to_send = std::format(L"\"{}\" \"{}\"", argv[0], fullpath);
-                            }
-                        }
-                    }
+            while(true) {
 
-                    COPYDATASTRUCT c;
-                    c.cbData = static_cast<DWORD>((msg_to_send.size() + 1) * sizeof(wchar));
-                    c.lpData = reinterpret_cast<void *>(msg_to_send.data());
-                    c.dwData = static_cast<DWORD>(copydata_t::commandline);
-                    SendMessageW(existing_window, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&c));
+                HWND existing_window = FindWindowW(window_class.c_str(), null);
+                if(existing_window != null) {
+                    forward_command_line(existing_window, cmd_line);
+                    return S_OK;
                 }
-
-                // Some confusion about whether this is legit but
-                // BringWindowToFront doesn't work for top level windows.
-
-                // The target instance also calls this, maybe one of them will work?
-
-                SwitchToThisWindow(existing_window, TRUE);
-
-                return S_OK;
+                if(primary) {
+                    break;
+                }
+                DWORD wait = WaitForSingleObject(instance_mutex, 50);
+                if(wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+                    // it exited without making a window, we're the one now
+                    break;
+                }
+                if(wait == WAIT_FAILED || GetTickCount64() > give_up) {
+                    LOG_WARN(L"Other instance didn't create a window, running anyway");
+                    break;
+                }
             }
         }
 
@@ -5867,7 +6456,16 @@ namespace
 
         uint64 system_memory_size_kb{ 0 };
 
-        CHK_BOOL(GetPhysicallyInstalledSystemMemory(&system_memory_size_kb));
+        // this fails on some VMs (no/bad SMBIOS memory tables), so fall back to the usable amount
+        if(!GetPhysicallyInstalledSystemMemory(&system_memory_size_kb)) {
+
+            LOG_WARN(L"GetPhysicallyInstalledSystemMemory failed: {}", windows_error_message(GetLastError()));
+
+            MEMORYSTATUSEX status{ sizeof(status) };
+            if(GlobalMemoryStatusEx(&status)) {
+                system_memory_size_kb = status.ullTotalPhys / 1024;
+            }
+        }
 
         app::system_memory_gb = system_memory_size_kb / 1048576;
 
@@ -5977,15 +6575,7 @@ namespace
                     break;
                 }
 
-                if(settings_ui::handle_dialog_message(&msg)) {
-                    continue;
-                }
-
-                if(msg.hwnd != window || !TranslateAcceleratorW(window, hotkeys::accelerators, &msg)) {
-
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
+                dispatch_message(msg);
             }
 
             if(quit) {
@@ -6036,7 +6626,11 @@ namespace
 
         if(!settings_purged) {
 
-            CHK_HR(settings.save());
+            // carry on cleaning up even if this fails
+            HRESULT save_hr = settings.save();
+            if(FAILED(save_hr)) {
+                LOG_ERROR(L"Can't save settings: {}", windows_error_message(save_hr));
+            }
         }
 
         SetEvent(quit_event);
@@ -6048,7 +6642,15 @@ namespace
         CloseHandle(quit_event);
         CloseHandle(window_created_event);
 
-        CoUninitialize();
+        OleUninitialize();
+
+        // let the next instance (maybe the relaunched one) be the one
+
+        if(instance_mutex != null) {
+            ReleaseMutex(instance_mutex);
+            CloseHandle(instance_mutex);
+            instance_mutex = null;
+        }
 
         // if relaunching as admin, do it last thing
 

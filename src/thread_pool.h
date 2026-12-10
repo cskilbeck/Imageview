@@ -89,11 +89,37 @@ namespace imageview
             return S_OK;
         }
 
+        //////////////////////////////////////////////////////////////////////
+        // background work (e.g. prefetching): at most max_workers items run at once, in the
+        // order they were queued. tag identifies an item so it can be promoted (see below)
+
+        HRESULT queue_work(void const *tag, std::function<void()> work);
+
+        // take a queued (not yet started) item out of the queue without running it, returns
+        // false if it's not queued (not queued, or already running)
+        bool remove_work(void const *tag);
+
+        // for diagnostics
+        int queued_work_count();
+        int running_work_count();
+
     private:
         void increment_thread_count();
         HRESULT decrement_thread_count();
+        void work_loop();
 
-        LONG thread_count;
-        HANDLE thread_exit_event;
+        LONG thread_count{ 0 };
+        HANDLE thread_exit_event{ null };
+
+        struct work_item
+        {
+            void const *tag;
+            std::function<void()> work;
+        };
+
+        std::mutex work_mutex;
+        std::deque<work_item> work_queue;
+        int workers_running{ 0 };
+        int max_workers{ 2 };
     };
 }

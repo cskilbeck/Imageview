@@ -186,7 +186,8 @@ namespace imageview
     HRESULT display_error(std::wstring const &message, HRESULT hr)
     {
         if(hr == 0) {
-            hr = HRESULT_FROM_WIN32(GetLastError());
+            DWORD gle = GetLastError();
+            hr = (gle == 0) ? E_FAIL : HRESULT_FROM_WIN32(gle);
         }
         std::wstring err = std::format(L"{}\r\n{}\r\n{}", localize(IDS_ERROR), message, windows_error_message(hr));
         message_box(null, err, MB_ICONEXCLAMATION);
@@ -334,24 +335,18 @@ namespace imageview
 
     //////////////////////////////////////////////////////////////////////
     // get a localized string by id
+    // thread safe: with a zero length LoadStringW returns a pointer to the (read only)
+    // string resource, there's no need to cache anything
 
     std::wstring localize(uint id)
     {
-        static std::unordered_map<uint, std::wstring> localized_strings;
-
-        auto f = localized_strings.find(id);
-
-        if(f != localized_strings.end()) {
-            return f->second;
-        }
-
-        wchar *str;
+        wchar const *str{ null };
         int len = LoadStringW(app::instance, id, reinterpret_cast<wchar *>(&str), 0);
 
-        if(len <= 0) {
+        if(len <= 0 || str == null) {
             return std::format(L"UNLOCALIZED_{}", id);
         }
-        return localized_strings.insert({ id, std::wstring(str, len) }).first->second;
+        return std::wstring(str, len);
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -391,7 +386,8 @@ namespace imageview
         if(err == 0) {
             err = GetLastError();
         }
-        HRESULT hr = HRESULT_FROM_WIN32(err);
+        // something failed but didn't set the last error: don't turn that into S_OK
+        HRESULT hr = (err == 0) ? E_FAIL : HRESULT_FROM_WIN32(err);
         std::wstring err_str = windows_error_message(hr);
         LOG_ERROR(L"ERROR {:08x} ({}) {}", hr, message, err_str);
         return hr;
@@ -523,15 +519,67 @@ namespace imageview
 
     HRESULT get_window_text(HWND hwnd, std::wstring &text)
     {
-        int len;
-        CHK_ZERO(len = GetWindowTextLengthW(hwnd));
+        // empty text isn't an error (0 with no last error)
+        SetLastError(0);
+        int len = GetWindowTextLengthW(hwnd);
+        if(len == 0) {
+            DWORD err = GetLastError();
+            if(err != 0) {
+                return HRESULT_FROM_WIN32(err);
+            }
+            text.clear();
+            return S_OK;
+        }
 
-        std::wstring t(len + 1, 0);
+        std::wstring t(static_cast<size_t>(len) + 1, 0);
 
-        CHK_ZERO(GetWindowTextW(hwnd, t.data(), len + 1));
+        SetLastError(0);
+        int got = GetWindowTextW(hwnd, t.data(), len + 1);
+        if(got == 0 && GetLastError() != 0) {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
 
-        text = t.substr(0, t.size() - 1);
+        // the text can change between the two calls
+        t.resize(static_cast<size_t>(got));
+        text = std::move(t);
+        return S_OK;
+    }
+    //////////////////////////////////////////////////////////////////////
 
+    HRESULT check_can_allocate(uint64 bytes)
+    {
+        LOG_CONTEXT("memory");
+
+        // small things aren't worth checking
+        if(bytes < (16llu << 20)) {
+            return S_OK;
+        }
+        if(bytes > static_cast<uint64>(PTRDIFF_MAX)) {
+            return E_OUTOFMEMORY;
+        }
+
+        // see if it can be committed right now (respects job limits, pagefile size etc), with
+        // some room to spare for everything else - commit without touching is cheap
+        uint64 const headroom = 64llu << 20;
+
+        void *probe = VirtualAlloc(null, static_cast<size_t>(bytes + headroom), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if(probe == null) {
+            LOG_WARN(L"Can't allocate {} MB: {}", bytes >> 20, windows_error_message(GetLastError()));
+            return E_OUTOFMEMORY;
+        }
+        VirtualFree(probe, 0, MEM_RELEASE);
+        return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
+    HRESULT resize_buffer(std::vector<byte> &buffer, uint64 size)
+    {
+        // growing might need old + new for a moment, but the new size is what matters
+        if(size > buffer.capacity()) {
+            CHK_HR(check_can_allocate(size));
+        }
+        buffer.resize(static_cast<size_t>(size));
         return S_OK;
     }
 }

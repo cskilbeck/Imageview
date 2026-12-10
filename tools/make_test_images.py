@@ -5,6 +5,8 @@ Generate test images for driving ImageView with tools/ivctl.py.
     python tools/make_test_images.py [OUTDIR]      (default: build/test_images)
 
 Creates:
+    cache/      20 1500x1500 images (9MB decoded each) for cache limit tests
+    nav_bad/    10 images with an undecodable one in the middle
     bigfolder/  20000 files (one real) to make folder scans slow
     basic/      a few small images with known pixel values (PNG, BMP, alpha)
     nav/        30 numbered solid-colour PNGs for next/prev/cache testing
@@ -130,6 +132,22 @@ def main():
     with open(os.path.join(edge, "not_an_image.png"), "w") as f:
         f.write("this is not a png\n")
     write_solid_png(os.path.join(edge, "name with spaces & ünïcödé.png"), 50, 50, (255, 128, 0, 255))
+
+    # cache: 20 images of ~9MB decoded each, for testing the cache size limit
+    cache = os.path.join(out, "cache")
+    os.makedirs(cache, exist_ok=True)
+    for i in range(20):
+        p = os.path.join(cache, f"big_{i + 1:02d}.png")
+        if not os.path.exists(p):
+            write_solid_png(p, 1500, 1500, hsv_color(i, 20))
+
+    # nav_bad: 10 good images with a truncated one in the middle
+    nav_bad = os.path.join(out, "nav_bad")
+    os.makedirs(nav_bad, exist_ok=True)
+    for i in range(10):
+        write_solid_png(os.path.join(nav_bad, f"img_{i + 1:02d}.png"), 200, 150, hsv_color(i, 10))
+    with open(os.path.join(nav_bad, "img_05b.png"), "wb") as f:
+        f.write(b"definitely not a png\n" * 100)    # (a truncated PNG still decodes, partially)
 
     # big folder: lots of (empty) files so a folder scan takes a measurable time
     big = os.path.join(out, "bigfolder")

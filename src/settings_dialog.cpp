@@ -285,8 +285,42 @@ namespace imageview::settings_ui
                     return true;
                 }
             }
+            // Ctrl+Tab, Ctrl+Shift+Tab switch pages (like a property sheet)
+            if(msg->message == WM_KEYDOWN && msg->wParam == VK_TAB && GetKeyState(VK_CONTROL) < 0 &&
+               (msg->hwnd == settings_dlg || IsChild(settings_dlg, msg->hwnd))) {
+                HWND tab_ctrl = GetDlgItem(settings_dlg, IDC_SETTINGS_TAB_CONTROL);
+                int count = TabCtrl_GetItemCount(tab_ctrl);
+                if(count > 0) {
+                    int step = GetKeyState(VK_SHIFT) < 0 ? count - 1 : 1;
+                    // sends TCN_SELCHANGING/TCN_SELCHANGE so the page is switched as if clicked
+                    TabCtrl_SetCurFocus(tab_ctrl, (TabCtrl_GetCurSel(tab_ctrl) + step) % count);
+                    // focus was on the old page?
+                    HWND focus = GetFocus();
+                    if(focus == null || !IsWindowVisible(focus)) {
+                        SendMessageW(settings_dlg, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(tab_ctrl), TRUE);
+                    }
+                }
+                return true;
+            }
+            // keyboard navigation (Tab, arrows, mnemonics) - the child dialogs are DS_CONTROL so
+            // this reaches the controls nested in the pages and setting rows
+            if(msg->hwnd == settings_dlg || IsChild(settings_dlg, msg->hwnd)) {
+                if(IsDialogMessageW(settings_dlg, msg)) {
+                    if(msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN || msg->message == WM_CHAR) {
+                        scroll_into_view(GetFocus());
+                    }
+                    return true;
+                }
+            }
         }
         return false;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
+    HWND dialog_window()
+    {
+        return settings_dlg;
     }
 
     //////////////////////////////////////////////////////////////////////

@@ -54,6 +54,8 @@ namespace imageview::app
         WM_NEW_SETTINGS = WM_USER + 2,            // here (lparam is a copy of dialog settings) are some new settings
         WM_RELAUNCH_AS_ADMIN = WM_USER + 3,       // please relaunch the application with admin privileges
         WM_AUTOMATION = WM_USER + 4,              // test automation request (lparam -> automation::request_t *)
+        WM_EXIF_PROMPT = WM_USER + 5,             // ask about applying EXIF orientation to the current image
+        WM_PREFETCH_SIZE = WM_USER + 6,           // prefetch size probe done (lparam -> image::image_file *)
     };
 
     //////////////////////////////////////////////////////////////////////

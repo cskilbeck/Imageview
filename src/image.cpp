@@ -28,8 +28,10 @@ namespace
     GUID const default_container_format = GUID_ContainerFormatPng;
 
     //////////////////////////////////////////////////////////////////////
-    // note exif is counter clockwise, WIC is clockwise, so 90/270 swapped
-    // also flip/transpose/transverse not supported, but seem to be rarely used
+    // EXIF orientation -> WIC transform which makes it display correctly
+    // note PHOTO_ORIENTATION_ROTATExxx names are counter clockwise, WIC is clockwise, so 90/270 swapped
+    // transpose/transverse are a flip + rotate (WIC flips first, then rotates - checked with
+    // build/test_images/exif and tools/check_exif.py)
 
     struct exif_transform_translator_t
     {
@@ -44,7 +46,11 @@ namespace
         { WICBitmapTransformRotate180, PHOTO_ORIENTATION_ROTATE180 },
         { WICBitmapTransformRotate270, PHOTO_ORIENTATION_ROTATE90 },
         { WICBitmapTransformFlipHorizontal, PHOTO_ORIENTATION_FLIPHORIZONTAL },
-        { WICBitmapTransformFlipVertical, PHOTO_ORIENTATION_FLIPVERTICAL }
+        { WICBitmapTransformFlipVertical, PHOTO_ORIENTATION_FLIPVERTICAL },
+        { static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal),
+          PHOTO_ORIENTATION_TRANSPOSE },
+        { static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal),
+          PHOTO_ORIENTATION_TRANSVERSE },
     };
 
     WICBitmapTransformOptions convert_exif_to_wic_transform(uint32 exif)
@@ -95,7 +101,74 @@ namespace
     SIZE constrain_dimensions(SIZE const &s)
     {
         float f = std::min(1.0f, (float)max_texture_size / std::max(s.cx, s.cy));
-        return { static_cast<LONG>(s.cx * f), static_cast<LONG>(s.cy * f) };
+        return { std::max(1L, static_cast<LONG>(s.cx * f)), std::max(1L, static_cast<LONG>(s.cy * f)) };
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // images are kept at full resolution (so save is lossless) unless the decoded pixels would
+    // be bigger than this, in which case they're downscaled to max_texture_size when loaded
+
+    uint64 const max_full_res_bytes = 1llu << 30;
+
+    SIZE decoded_dimensions(SIZE const &s)
+    {
+        if(bytes_per_row(s.cx) * s.cy > max_full_res_bytes) {
+            return constrain_dimensions(s);
+        }
+        return s;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // area-averaging downscale of BGRA pixels, for textures bigger than the GPU can handle
+
+    HRESULT downscale_pixels(imageview::image::image_t const &src,
+                             uint dst_w,
+                             uint dst_h,
+                             std::vector<byte> &dst,
+                             uint &dst_pitch)
+    {
+        dst_pitch = static_cast<uint>(bytes_per_row(dst_w));
+        CHK_HR(imageview::resize_buffer(dst, static_cast<uint64>(dst_pitch) * dst_h));
+
+        double const sx = static_cast<double>(src.width) / dst_w;
+        double const sy = static_cast<double>(src.height) / dst_h;
+
+        for(uint dy = 0; dy < dst_h; ++dy) {
+
+            double const y0 = dy * sy;
+            double const y1 = std::min<double>(src.height, (dy + 1) * sy);
+
+            byte *out = dst.data() + static_cast<size_t>(dst_pitch) * dy;
+
+            for(uint dx = 0; dx < dst_w; ++dx) {
+
+                double const x0 = dx * sx;
+                double const x1 = std::min<double>(src.width, (dx + 1) * sx);
+
+                double acc[4]{};
+                double total = 0;
+
+                for(uint y = static_cast<uint>(y0); y < y1; ++y) {
+
+                    double wy = std::min<double>(y + 1, y1) - std::max<double>(y, y0);
+                    byte const *row = src.pixels + static_cast<size_t>(src.row_pitch) * y;
+
+                    for(uint x = static_cast<uint>(x0); x < x1; ++x) {
+
+                        double w = wy * (std::min<double>(x + 1, x1) - std::max<double>(x, x0));
+                        byte const *p = row + x * 4llu;
+                        for(int c = 0; c < 4; ++c) {
+                            acc[c] += p[c] * w;
+                        }
+                        total += w;
+                    }
+                }
+                for(int c = 0; c < 4; ++c) {
+                    *out++ = static_cast<byte>(std::clamp(acc[c] / std::max(total, 1e-9) + 0.5, 0.0, 255.0));
+                }
+            }
+        }
+        return S_OK;
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -264,7 +337,7 @@ namespace imageview::image
 
         CHK_HR(frame->GetSize(&w, &h));
 
-        SIZE s = constrain_dimensions(SIZE{ static_cast<LONG>(w), static_cast<LONG>(h) });
+        SIZE s = decoded_dimensions(SIZE{ static_cast<LONG>(w), static_cast<LONG>(h) });
 
         width = s.cx;
         height = s.cy;
@@ -398,15 +471,7 @@ namespace imageview::image
             return E_NOINTERFACE;
         }
 
-        ComPtr<IWICColorContext> color_context;
-
-        CHK_HR(wic->CreateColorContext(&color_context));
-
-        CHK_HR(color_context->InitializeFromMemory(bytes, (uint)file_size));
-
-        WICColorContextType color_context_type;
-        CHK_HR(color_context->GetType(&color_context_type));
-        LOG_DEBUG(L"Color Context for {} is {}", file->filename, (uint)color_context_type);
+        // NOTE: no colour management yet (see docs/audit-items.md IV-44)
 
         // get frame decoder
 
@@ -426,7 +491,10 @@ namespace imageview::image
 
         WICBitmapTransformOptions transform = WICBitmapTransformRotate0;
 
-        if(settings.image_rotation_option != exif_option::exif_option_ignore) {
+        file->exif_orientation = PHOTO_ORIENTATION_NORMAL;
+        file->orientation_pending = false;
+
+        if(file->rotation_option != exif_option::exif_option_ignore) {
 
             ComPtr<IWICMetadataQueryReader> mqr;
             if(SUCCEEDED(frame->GetMetadataQueryReader(&mqr))) {
@@ -438,23 +506,23 @@ namespace imageview::image
 
                 if(SUCCEEDED(mqr->GetMetadataByName(orientation_flag, &var))) {
                     if(var.vt == VT_UI2) {
-                        transform = convert_exif_to_wic_transform(var.uiVal);
+                        file->exif_orientation = var.uiVal;
                         LOG_DEBUG(L"EXIF orientation for {} is {} (WIC transform {}, setting={})",
                                   file->filename,
                                   var.uiVal,
-                                  (uint)transform,
-                                  (uint)settings.image_rotation_option);
+                                  (uint)convert_exif_to_wic_transform(var.uiVal),
+                                  (uint)file->rotation_option);
                     }
                     (void)PropVariantClear(&var);
                 }
             }
 
-            if(transform != WICBitmapTransformRotate0 &&
-               settings.image_rotation_option == exif_option::exif_option_prompt) {
-                if(file->is_cache_load ||
-                   message_box(app::window, L"Apply EXIF orientation transform?", MB_YESNO | MB_ICONQUESTION) !=
-                       IDYES) {
-                    transform = WICBitmapTransformRotate0;
+            if(convert_exif_to_wic_transform(file->exif_orientation) != WICBitmapTransformRotate0) {
+                if(file->rotation_option == exif_option::exif_option_prompt) {
+                    // decode as-is, the UI thread asks when (if) it's shown, see apply_orientation()
+                    file->orientation_pending = true;
+                } else {
+                    transform = convert_exif_to_wic_transform(file->exif_orientation);
                 }
             }
         }
@@ -473,7 +541,11 @@ namespace imageview::image
         CHK_HR(bmp_src->GetSize(&w, &h));
 
         SIZE src_size{ static_cast<LONG>(w), static_cast<LONG>(h) };
-        SIZE dst_size = constrain_dimensions(src_size);
+        SIZE dst_size = decoded_dimensions(src_size);
+
+        file->source_width = w;
+        file->source_height = h;
+        file->downscaled_on_load = dst_size.cx != src_size.cx || dst_size.cy != src_size.cy;
 
         if(dst_size.cx != src_size.cx || dst_size.cy != src_size.cy) {
 
@@ -585,7 +657,7 @@ namespace imageview::image
             return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
         }
 
-        file->pixels.resize((size_t)total_bytes);
+        CHK_HR(resize_buffer(file->pixels, total_bytes));
 
         // if CopyPixels fails, free the buffer on exit
 
@@ -609,6 +681,75 @@ namespace imageview::image
 
         file->img.pixels = file->pixels.data();
 
+        // source dimensions as displayed (rotated by 90/270?)
+        if((transform & WICBitmapTransformRotate90) != 0) {
+            std::swap(file->source_width, file->source_height);
+        }
+
+        return S_OK;
+    }
+
+    //////////////////////////////////////////////////////////////////////
+    // apply the EXIF orientation to already decoded pixels (prompt mode, user said yes)
+
+    HRESULT apply_orientation(image_file *file)
+    {
+        if(file == null || !file->is_decoded()) {
+            return E_INVALIDARG;
+        }
+
+        WICBitmapTransformOptions transform = convert_exif_to_wic_transform(file->exif_orientation);
+        file->orientation_pending = false;
+
+        if(transform == WICBitmapTransformRotate0) {
+            return S_OK;
+        }
+
+        auto wic = get_wic();
+        if(wic == null) {
+            return E_NOINTERFACE;
+        }
+
+        image_t const &img = file->img;
+
+        // wrap the existing pixels (CreateBitmapFromMemory copies them, so it's buffered,
+        // which avoids the per-pixel decode behaviour of the flip rotator)
+        ComPtr<IWICBitmap> src;
+        CHK_HR(wic->CreateBitmapFromMemory(img.width,
+                                           img.height,
+                                           GUID_WICPixelFormat32bppBGRA,
+                                           img.row_pitch,
+                                           static_cast<uint>(img.size()),
+                                           const_cast<BYTE *>(img.pixels),
+                                           &src));
+
+        ComPtr<IWICBitmapFlipRotator> flip_rotater;
+        CHK_HR(wic->CreateBitmapFlipRotator(&flip_rotater));
+        CHK_HR(flip_rotater->Initialize(src.Get(), transform));
+
+        uint w, h;
+        CHK_HR(flip_rotater->GetSize(&w, &h));
+
+        uint64 row_pitch = bytes_per_row(w);
+        uint64 total_bytes = row_pitch * h;
+        if(total_bytes > UINT32_MAX) {
+            return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
+        }
+
+        std::vector<byte> pixels;
+        CHK_HR(resize_buffer(pixels, total_bytes));
+        CHK_HR(flip_rotater->CopyPixels(
+            null, static_cast<uint>(row_pitch), static_cast<uint>(total_bytes), pixels.data()));
+
+        if((transform & WICBitmapTransformRotate90) != 0) {
+            std::swap(file->source_width, file->source_height);
+        }
+
+        file->pixels = std::move(pixels);
+        file->img.pixels = file->pixels.data();
+        file->img.width = w;
+        file->img.height = h;
+        file->img.row_pitch = static_cast<uint>(row_pitch);
         return S_OK;
     }
 
@@ -652,13 +793,13 @@ namespace imageview::image
 
         uint32 size = static_cast<uint32>(dst_size);
 
-        std::vector<byte> data(size);
-        memcpy(data.data(), bytes, size);
-
         GUID src_format = GUID_WICPixelFormat32bppBGRA;
 
+        // CreateBitmapFromMemory copies the pixels (and doesn't modify the source)
+        CHK_HR(check_can_allocate(size));
         ComPtr<IWICBitmap> memory_bitmap;
-        CHK_HR(wic->CreateBitmapFromMemory(width, height, src_format, pitch, size, data.data(), &memory_bitmap));
+        CHK_HR(wic->CreateBitmapFromMemory(
+            width, height, src_format, pitch, size, const_cast<byte *>(bytes), &memory_bitmap));
 
         ComPtr<IWICBitmapSource> bmp_src;
         bmp_src.Attach(memory_bitmap.Detach());
@@ -773,16 +914,35 @@ namespace imageview::image
             }
         }
 
+        // too big for the GPU? use a downscaled copy (the full resolution pixels are kept for saving)
+
+        std::vector<byte> scaled_pixels;
+        image_t scaled{};
+
+        if(image.width > max_texture_size || image.height > max_texture_size) {
+
+            SIZE s = constrain_dimensions(SIZE{ static_cast<LONG>(image.width), static_cast<LONG>(image.height) });
+
+            LOG_INFO(L"Texture downscaled from {}x{} to {}x{}", image.width, image.height, s.cx, s.cy);
+
+            scaled.width = s.cx;
+            scaled.height = s.cy;
+            CHK_HR(downscale_pixels(image, scaled.width, scaled.height, scaled_pixels, scaled.row_pitch));
+            scaled.pixels = scaled_pixels.data();
+        }
+
+        image_t const &src = scaled.pixels != null ? scaled : image;
+
         // Create texture
 
-        CD3D11_TEXTURE2D_DESC desc(format, image.width, image.height);
+        CD3D11_TEXTURE2D_DESC desc(format, src.width, src.height);
 
         CD3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc(D3D11_SRV_DIMENSION_TEXTURE2D, desc.Format);
 
         D3D11_SUBRESOURCE_DATA initData;
-        initData.pSysMem = image.pixels;
-        initData.SysMemPitch = image.row_pitch;
-        initData.SysMemSlicePitch = (uint)image.size();
+        initData.pSysMem = src.pixels;
+        initData.SysMemPitch = src.row_pitch;
+        initData.SysMemSlicePitch = (uint)src.size();
 
         D3D11_SUBRESOURCE_DATA *id = &initData;
 
@@ -801,7 +961,7 @@ namespace imageview::image
         CHK_HR(d3d_device->CreateShaderResourceView(tex.Get(), &SRVDesc, &texture_view));
 
         if(autogen) {
-            d3d_context->UpdateSubresource(tex.Get(), 0, null, image.pixels, image.row_pitch, (uint)image.size());
+            d3d_context->UpdateSubresource(tex.Get(), 0, null, src.pixels, src.row_pitch, (uint)src.size());
             d3d_context->GenerateMips(texture_view.Get());
         }
 

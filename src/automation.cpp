@@ -308,6 +308,61 @@ namespace
     }
 
     //////////////////////////////////////////////////////////////////////
+    // this process's threads grouped by the module their start address is in
+
+    std::string threads_json()
+    {
+        using query_fn = LONG(WINAPI *)(HANDLE, int, PVOID, ULONG, PULONG);
+        auto query = reinterpret_cast<query_fn>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
+
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if(snap == INVALID_HANDLE_VALUE) {
+            return error_response(HRESULT_FROM_WIN32(GetLastError()), "CreateToolhelp32Snapshot");
+        }
+        DEFER(CloseHandle(snap));
+
+        std::map<std::wstring, int> by_module;
+        int total = 0;
+        DWORD const pid = GetCurrentProcessId();
+
+        THREADENTRY32 te{ sizeof(te) };
+        for(BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+            if(te.th32OwnerProcessID != pid) {
+                continue;
+            }
+            total += 1;
+            std::wstring module = L"?";
+            HANDLE t = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+            if(t != null) {
+                void *start = null;
+                // 9 = ThreadQuerySetWin32StartAddress
+                if(query != null && query(t, 9, &start, sizeof(start), null) == 0 && start != null) {
+                    HMODULE m = null;
+                    if(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                          reinterpret_cast<LPCWSTR>(start),
+                                          &m)) {
+                        wchar_t name[MAX_PATH];
+                        if(GetModuleFileNameW(m, name, MAX_PATH) != 0) {
+                            module = name;
+                            module = module.substr(module.find_last_of(L'\\') + 1);
+                        }
+                    }
+                }
+                CloseHandle(t);
+            }
+            by_module[module] += 1;
+        }
+
+        json_object modules;
+        for(auto const &[name, count] : by_module) {
+            modules.add(utf8(name).c_str(), count);
+        }
+        return ok_response(json_object{}.add("threads", total).add_raw("by_start_module", modules.str()));
+    }
+
+    //////////////////////////////////////////////////////////////////////
     // process stats
 
     std::string perf_json()
@@ -483,10 +538,13 @@ namespace
         if(end != args[1].c_str() && *end == 0) {
             id = static_cast<int>(n);
         } else {
+            // ignore mnemonic '&'s on both sides ("Yes" and "&Yes" both match "&Yes")
+            std::wstring wanted = args[1];
+            wanted.erase(std::remove(wanted.begin(), wanted.end(), L'&'), wanted.end());
             for(auto const &b : d.buttons) {
                 std::wstring t = b.second;
                 t.erase(std::remove(t.begin(), t.end(), L'&'), t.end());
-                if(_wcsicmp(t.c_str(), args[1].c_str()) == 0) {
+                if(_wcsicmp(t.c_str(), wanted.c_str()) == 0) {
                     id = b.first;
                     break;
                 }
@@ -576,6 +634,7 @@ namespace
             "dialogs                               open dialogs/message boxes in the process",
             "dialog_click <id|text> [index]        click a button in a dialog",
             "cancel_mode                           dismiss an open popup menu (right click opens one)",
+            "threads                               thread count by the module of their start address",
             "wait_idle [timeout_ms]                wait for loads/scans/animation to finish",
             "set_timeout <ms>                      UI thread response timeout (default 10000)",
             "quit                                  close the main window",
@@ -601,6 +660,10 @@ namespace
             "screenshot <path.png>                 render a frame and save the back buffer",
             "simulate_device_lost                  make the next Present fail with DEVICE_REMOVED",
             "message_stats [reset]                 counts of messages received by the main window",
+            "save_settings                         write settings to the registry now",
+            "drop <path> | drop text:<string>      drag and drop onto the window (reports the drop effects)",
+            "focus [settings]                      which control has the keyboard focus (activate settings dialog)",
+            "focus_key <key> [shift] [ctrl]        key to the focused control via the main loop (dialog navigation)",
             "settings                              all settings (name -> value)",
             "setting <name> [value]                get or set a setting (applied like the dialog does)",
         };
@@ -641,6 +704,9 @@ namespace
         }
         if(cmd == L"perf") {
             return perf_json();
+        }
+        if(cmd == L"threads") {
+            return threads_json();
         }
         if(cmd == L"log") {
             return log_json(args);
@@ -891,6 +957,32 @@ namespace imageview::automation
             return {};
         }
         return L"_automation" + (env().instance_name.empty() ? std::wstring{} : L"_" + env().instance_name);
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
+    void test_delay(wchar_t const *env_var)
+    {
+        if(!enabled()) {
+            return;
+        }
+        wchar_t buf[32]{};
+        if(GetEnvironmentVariableW(env_var, buf, _countof(buf)) == 0) {
+            return;
+        }
+        int ms = _wtoi(buf);
+        if(ms > 0) {
+            Sleep(static_cast<DWORD>(ms));
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
+    void capture_log()
+    {
+        if(enabled()) {
+            logger::log_hook = capture_log_line;
+        }
     }
 
     //////////////////////////////////////////////////////////////////////

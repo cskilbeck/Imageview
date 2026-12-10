@@ -90,6 +90,13 @@ namespace imageview::automation
     // suffix for the window class name (empty if automation not enabled)
     std::wstring window_class_suffix();
 
+    // start capturing log lines for the 'log' command (call as early as possible)
+    void capture_log();
+
+    // test hook: if automation is enabled and environment variable `env_var` is set to a number,
+    // sleep that many milliseconds (to simulate slow storage etc)
+    void test_delay(wchar_t const *env_var);
+
     // start/stop the pipe server thread. `window` receives WM_AUTOMATION messages
     HRESULT start(HWND window);
     void stop();
@@ -104,6 +111,14 @@ namespace imageview::automation
     inline std::wstring window_class_suffix()
     {
         return {};
+    }
+
+    inline void capture_log()
+    {
+    }
+
+    inline void test_delay(wchar_t const *)
+    {
     }
 
     inline HRESULT start(HWND)

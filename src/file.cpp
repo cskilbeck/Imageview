@@ -1,22 +1,44 @@
 #include "pch.h"
 
+LOG_CONTEXT("file");
+
 //////////////////////////////////////////////////////////////////////
 
 namespace
 {
     struct path_parts
     {
-        wchar drive[MAX_PATH];
-        wchar directory[MAX_PATH];
-        wchar filename[MAX_PATH];
-        wchar extension[MAX_PATH];
+        std::wstring drive;
+        std::wstring directory;
+        std::wstring filename;
+        std::wstring extension;
     };
+
+    //////////////////////////////////////////////////////////////////////
+    // buffers sized for the whole path so long (\\?\) paths work
 
     HRESULT get_path_parts(path_parts &p, std::wstring const &filename)
     {
-        if(_wsplitpath_s(filename.c_str(), p.drive, p.directory, p.filename, p.extension) != 0) {
-            return HRESULT_FROM_WIN32(GetLastError());
+        size_t const len = filename.size() + 1;
+        std::vector<wchar> drive(len), directory(len), name(len), extension(len);
+
+        errno_t err = _wsplitpath_s(filename.c_str(),
+                                    drive.data(),
+                                    len,
+                                    directory.data(),
+                                    len,
+                                    name.data(),
+                                    len,
+                                    extension.data(),
+                                    len);
+        if(err != 0) {
+            // it's an errno, not a win32 error
+            return HRESULT_FROM_WIN32(err == ERANGE ? ERROR_FILENAME_EXCED_RANGE : ERROR_BAD_PATHNAME);
         }
+        p.drive = drive.data();
+        p.directory = directory.data();
+        p.filename = name.data();
+        p.extension = extension.data();
         return S_OK;
     }
 }
@@ -81,7 +103,7 @@ namespace imageview::file
         }
 
         // make space in the buffer
-        buffer.resize(file_size.LowPart);
+        CHK_HR(resize_buffer(buffer, file_size.LowPart));
 
         // prepare for readfile
         OVERLAPPED overlapped{ 0 };
@@ -99,6 +121,17 @@ namespace imageview::file
             return HRESULT_FROM_WIN32(GetLastError());
         }
 
+        // if we return before the read completes, cancel it and wait for it to finish: the kernel
+        // writes to buffer and overlapped (on this stack) and signals the event until then
+        auto abandon_io = [&]() {
+            CancelIoEx(file_handle, &overlapped);
+            DWORD ignored;
+            BOOL completed = GetOverlappedResult(file_handle, &overlapped, &ignored, TRUE);
+            LOG_DEBUG(L"Read of {} abandoned ({})",
+                      filename,
+                      completed ? L"had completed" : windows_error_message(GetLastError()));
+        };
+
         // wait for the file read to complete or cancel signal
         DWORD bytes_loaded;
         HANDLE handles[2] = { overlapped.hEvent, cancel_event };
@@ -110,7 +143,7 @@ namespace imageview::file
 #if SLOW_THINGS_DOWN    // artifically slow down file loading
         DWORD x = WaitForSingleObject(cancel_event, (std::rand() % 2000) + 1000);
         if(x == WAIT_OBJECT_0) {
-            CancelIo(file_handle);
+            abandon_io();
             return E_ABORT;
         }
 #endif
@@ -134,19 +167,22 @@ namespace imageview::file
 
         // cancel requested, cancel the IO and return operation aborted
         case WAIT_OBJECT_0 + 1:
-            // don't check for CancelIo error status
-            // if it fails, there's nothing we can do about it anyway
-            // and we want to return E_ABORT
-            CancelIo(file_handle);
+            // don't check for CancelIoEx error status (the read may have just finished)
+            // we want to return E_ABORT either way
+            abandon_io();
             return E_ABORT;
 
         // this should not be possible
         case WAIT_ABANDONED:
+            abandon_io();
             return E_UNEXPECTED;
 
         // error in WaitForMultipleObjects
-        default:
-            return HRESULT_FROM_WIN32(GetLastError());
+        default: {
+            HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+            abandon_io();
+            return hr;
+        }
         }
     }
 
@@ -239,7 +275,7 @@ namespace imageview::file
                     if(supported) {
 
                         // it's something we can load, add it to the vector of files
-                        files.emplace_back(filename, f->LastWriteTime.QuadPart);
+                        files.emplace_back(filename, f->LastWriteTime.QuadPart, f->FileAttributes);
                     }
                 }
 
@@ -305,7 +341,7 @@ namespace imageview::file
     {
         path_parts p;
         CHK_HR(get_path_parts(p, filename));
-        path = std::wstring(p.drive) + p.directory;
+        path = p.drive + p.directory;
         if(path.empty()) {
             path = L".";
         } else if(path.back() == '\\') {
@@ -320,7 +356,7 @@ namespace imageview::file
     {
         path_parts p;
         CHK_HR(get_path_parts(p, path));
-        name = std::wstring(p.filename);
+        name = p.filename;
         return S_OK;
     }
 
@@ -330,7 +366,7 @@ namespace imageview::file
     {
         path_parts p;
         CHK_HR(get_path_parts(p, path));
-        filename = std::wstring(p.filename) + p.extension;
+        filename = p.filename + p.extension;
         return S_OK;
     }
 
@@ -340,7 +376,7 @@ namespace imageview::file
     {
         path_parts p;
         CHK_HR(get_path_parts(p, filename));
-        extension = std::wstring(p.extension);
+        extension = p.extension;
         return S_OK;
     }
 

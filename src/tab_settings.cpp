@@ -48,6 +48,29 @@ namespace
     bool sections_should_update{ false };
 
     //////////////////////////////////////////////////////////////////////
+    // rows of a collapsed section are hidden (not just clipped) so they're out of the tab order
+
+    void show_section_rows(section_setting const *s)
+    {
+        HWND header = GetDlgItem(s->window, IDC_STATIC_SETTING_NAME);
+
+        bool collapsing = s->target_height <= s->banner_height;
+        bool show = !collapsing || s->current_height > s->banner_height;
+
+        // keyboard focus in a collapsing section goes to its header
+        HWND focus = GetFocus();
+        if(collapsing && focus != null && focus != header && IsChild(s->window, focus)) {
+            SendMessageW(GetAncestor(s->window, GA_ROOT), WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(header), TRUE);
+        }
+
+        for(HWND row = GetWindow(s->window, GW_CHILD); row != null; row = GetWindow(row, GW_HWNDNEXT)) {
+            if(row != header && ((GetWindowLongW(row, GWL_STYLE) & WS_VISIBLE) != 0) != show) {
+                ShowWindow(row, show ? SW_SHOWNA : SW_HIDE);
+            }
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////
     // animate any expanding/contracting sections
     // update the scroll bars
     // position the sections based on the scrollbar position
@@ -86,6 +109,7 @@ namespace
                     s->current_height = std::clamp(s->current_height + diff, s->banner_height, s->expanded_height);
                     sections_should_update |= s->current_height != s->target_height;
                 }
+                show_section_rows(s);
                 total_height += s->current_height;
             }
 
@@ -576,6 +600,44 @@ namespace imageview::settings_ui
 
     //////////////////////////////////////////////////////////////////////
     // true while sections are expanding/contracting (main loop keeps calling update())
+
+    //////////////////////////////////////////////////////////////////////
+    // scroll the settings list so a control (e.g. after Tab) is in view
+
+    void scroll_into_view(HWND control)
+    {
+        if(settings_container == null || control == null || !IsChild(settings_container, control)) {
+            return;
+        }
+        RECT client;
+        GetClientRect(settings_container, &client);
+
+        RECT rc;
+        GetWindowRect(control, &rc);
+        MapWindowPoints(HWND_DESKTOP, settings_container, reinterpret_cast<LPPOINT>(&rc), 2);
+
+        // show the whole setting row if it's a row control
+        HWND row = GetParent(control);
+        if(row != null && row != settings_container && GetParent(row) != settings_container) {
+            RECT row_rc;
+            GetWindowRect(row, &row_rc);
+            MapWindowPoints(HWND_DESKTOP, settings_container, reinterpret_cast<LPPOINT>(&row_rc), 2);
+            rc.top = std::min(rc.top, row_rc.top);
+            rc.bottom = std::max(rc.bottom, row_rc.bottom);
+        }
+
+        int diff = 0;
+        if(rc.top < client.top) {
+            diff = rc.top - client.top;
+        } else if(rc.bottom > client.bottom) {
+            diff = std::min(rc.bottom - client.bottom, rc.top - client.top);
+        }
+        if(diff != 0) {
+            SetScrollPos(settings_container, SB_VERT, settings_scrollpos[SB_VERT] + diff, true);
+            settings_scrollpos[SB_VERT] = GetScrollPos(settings_container, SB_VERT);
+            refresh_sections(settings_container);
+        }
+    }
 
     bool settings_page_animating()
     {

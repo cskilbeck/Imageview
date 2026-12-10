@@ -12,4 +12,7 @@ namespace imageview::settings_ui
 
     // true if update() needs calling again next frame
     bool is_animating();
+
+    // null if it's not open
+    HWND dialog_window();
 }

@@ -106,6 +106,7 @@ using Microsoft::WRL::ComPtr;
 #include <string>
 #include <format>
 #include <functional>
+#include <deque>
 #include <algorithm>
 #include <mutex>
 #include <vector>

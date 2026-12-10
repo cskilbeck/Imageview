@@ -4,6 +4,12 @@
 
 //////////////////////////////////////////////////////////////////////
 
+namespace imageview
+{
+    // defined in settings.h (opaque declaration, underlying type is fixed)
+    enum exif_option : uint;
+}
+
 namespace imageview::image
 {
     //////////////////////////////////////////////////////////////////////
@@ -67,6 +73,22 @@ namespace imageview::image
         std::vector<byte> pixels;        // decoded pixels from the file, format is always BGRA32
         bool is_clipboard{ false };      // is it the dummy clipboard image_file?
 
+        // what to do with EXIF orientation - copied from settings by the UI thread when the
+        // image_file is created, so decode() (on a worker thread) doesn't read settings
+        exif_option rotation_option{ static_cast<exif_option>(1) };    // exif_option_apply
+
+        // dimensions of the image in the file (after EXIF orientation), img may be smaller if
+        // the image was too big to keep at full resolution (see downscaled_on_load)
+        uint source_width{ 0 };
+        uint source_height{ 0 };
+        bool downscaled_on_load{ false };
+
+        uint64 estimated_size{ 0 };    // prefetch: file size + decoded size, from the headers (0 = can't load)
+        uint64 reserved_size{ 0 };     // prefetch: cache space reserved for this while it loads
+
+        uint16 exif_orientation{ 1 };      // EXIF orientation tag (1 = normal) found by decode()
+        bool orientation_pending{ false };  // prompt mode: pixels not transformed yet, ask the user when shown
+
         image_t img{};
 
         bool is_decoded() const
@@ -100,6 +122,9 @@ namespace imageview::image
     HRESULT get_size(std::wstring const &filename, uint32 &width, uint32 &height, uint64 &total_size);
 
     HRESULT decode(image_file *file);
+
+    // transform decoded pixels according to file->exif_orientation (for prompt mode, after the user says yes)
+    HRESULT apply_orientation(image_file *file);
 
     // encode 32bpp BGRA pixels as a PNG in a GMEM_MOVEABLE HGLOBAL (e.g. for the clipboard)
     // caller owns *result

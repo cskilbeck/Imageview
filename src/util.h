@@ -19,6 +19,13 @@ namespace imageview
     int message_box(HWND hwnd, std::wstring const &text, uint buttons);
 
     //////////////////////////////////////////////////////////////////////
+    // exceptions are disabled, so a failed allocation terminates the app: check big
+    // allocations first (E_OUTOFMEMORY if there's not enough commit available)
+
+    HRESULT check_can_allocate(uint64 bytes);
+    HRESULT resize_buffer(std::vector<byte> &buffer, uint64 size);
+
+    //////////////////////////////////////////////////////////////////////
     // color admin
 
     uint32 color_to_uint32(vec4 color);
